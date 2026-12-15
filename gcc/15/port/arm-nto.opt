@@ -1,0 +1,15 @@
+; QNX Neutrino ARM options (mirror of i386/nto.opt).
+
+G
+Driver
+
+YP,
+Driver Joined
+
+pthread
+Driver
+
+rdynamic
+Driver
+
+; Keep trailing blank line above.

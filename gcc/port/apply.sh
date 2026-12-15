@@ -64,39 +64,9 @@ else
   ' libgcc/config.host > libgcc/config.host.new && mv libgcc/config.host.new libgcc/config.host
 fi
 
-echo ">> arm.md: .inst -> .word/.short for the trap insn (gas 2.19 has no .inst)"
-# GCC 8 still emits the trap (__builtin_trap / bounds check) as '.inst
-# 0xe7f000f0' (ARM) / '.inst 0xdeff' (Thumb); binutils 2.19's gas predates the
-# .inst pseudo-op. Emit the identical instruction word as data instead - the
-# CPU executes it the same; only the disassembler's code/data marking differs.
-sed -i '/0xe7f000f0/ s/\.inst/.word/; /0xdeff/ s/\.inst/.short/' gcc/config/arm/arm.md
-
-echo ">> sync.md: dmb ish -> dmb sy (gas 2.19 knows no barrier domain options)"
-# gas 2.19 accepts 'dmb sy' but rejects 'dmb ish' (probe-verified). sy is the
-# full-system barrier - a strict superset of inner-shareable, so semantics are
-# preserved (marginally more conservative). This also matches what our GCC
-# 4.9.4 emits today, i.e. the exact barrier already validated on device.
-sed -i '/dmb/ s/ish/sy/g' gcc/config/arm/sync.md
-
-echo ">> vfp.md: vmrs APSR_nzcv -> fmstat (gas 2.19 predates the vmrs mnemonic)"
-# gas 2.19 accepts nearly all UAL VFP mnemonics EXCEPT vmrs/vmsr (probe-
-# verified; vcmp/vcvt/vmla/... all pass). GCC 8 emits vmrs only in vfp.md's
-# fcmp pattern - the FPSCR-flag transfer after a float compare. fmstat is the
-# identical instruction's pre-UAL name (what GCC 4.9 emits today), and gas
-# accepts its conditional forms (fmstateq) too. set/get_fpscr already use raw
-# mcr/mrc p10; the vmrs/vmsr in arm.c is CMSE-only (armv8-m, unreachable).
-sed -i 's/vmrs%?\\\\tAPSR_nzcv, FPSCR/fmstat%?/' gcc/config/arm/vfp.md
-grep -q 'fmstat' gcc/config/arm/vfp.md || { echo "vmrs->fmstat sed did not land" >&2; exit 1; }
-
-echo ">> libgcc arm asm: strip .cfi_* annotations (gas 2.19 lacks .cfi_sections)"
-# bpabi.S/ieee754-*.S use '.cfi_sections .debug_frame' UNCONDITIONALLY (GCC 8
-# assumes gas >= 2.20; libgcc's HAVE_AS_CFI_SECTIONS check exists but these
-# files don't use it). The annotations are debug-only; dropping them all
-# reproduces exactly what the 4.9 libgcc shipped (no CFI in the hand asm).
-# CFI_START/END_FUNCTION macros in lib1funcs.S become empty macros - valid.
-sed -i '/^[[:space:]]*\.cfi_/d' \
-    libgcc/config/arm/lib1funcs.S libgcc/config/arm/bpabi.S \
-    libgcc/config/arm/ieee754-df.S libgcc/config/arm/ieee754-sf.S
+# Modern binutils (2.47) is present before GCC configure/build, so gas 2.19
+# workarounds (.inst->.word, dmb ish->sy, vmrs->fmstat, stripping .cfi_*) are
+# no longer needed: GCC emits native UAL, inner-shareable dmb ish, and CFI.
 
 echo ">> widening libstdc++ qnx os match (qnx6.[12]* -> qnx6.[0-9]*)"
 sed -i 's/qnx6\.\[12\]\*)/qnx6.[0-9]*)/' libstdc++-v3/configure.host

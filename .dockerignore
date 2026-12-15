@@ -1,0 +1,19 @@
+# Exclude VCS, tests, ports, host wrappers, docs, and macOS AppleDouble noise
+# from the Docker build context so layer caches stay stable and uploads fast.
+.git
+.gitignore
+.gitattributes
+.dockerignore
+README.md
+**/README.md
+**/.DS_Store
+**/._*
+._*
+.DS_Store
+tests/
+ports/
+host-scripts/
+go/
+rust/shim/*.o
+rust/shim/*.a
+rust/tests/*/target/

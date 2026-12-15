@@ -84,6 +84,7 @@ translate() {
                                                          # still compiles C++ (cc1plus) but never auto-adds
                                                          # libstdc++ - the -nostdlib++ intent.
             -a)        ar_target="${1:-}"; shift || true ;;  # qcc librarian: qcc -a <archive> <objs> -> ar (after translate)
+            -a?*)      ar_target="${a#-a}" ;;               # attached form: qcc -a<archive>
             -M)        saw_bare_M=1 ;;                  # decided after the loop
             -c|-S|-E)  compile_only=1; args+=("$a") ;;
             -o)        out_file="${1:-}"; args+=("$a" "${1:-}"); shift || true ;;
@@ -123,9 +124,9 @@ if [ -n "$ar_target" ]; then
     ar_objs=()
     for x in "${args[@]:-}"; do case "$x" in *.o|*.a) ar_objs+=("$x") ;; esac; done
     ar="${QCC_AR:-${QCC_TARGET}-ar}"
-    [ -n "${QCC_DEBUG:-}" ] && printf 'qcc-shim: %s rc %s%s\n' "$ar" "$ar_target" "$(printf ' %s' "${ar_objs[@]:-}")" >&2
+    [ -n "${QCC_DEBUG:-}" ] && printf 'qcc-shim: %s rcs %s%s\n' "$ar" "$ar_target" "$(printf ' %s' "${ar_objs[@]:-}")" >&2
     rm -f "$ar_target"
-    exec "$ar" rc "$ar_target" "${ar_objs[@]}"
+    exec "$ar" rcs "$ar_target" "${ar_objs[@]}"
 fi
 
 drv="$CC"; { [ "$want_cxx" = 1 ] && [ "${force_cdriver:-0}" = 0 ]; } && drv="$CXX"

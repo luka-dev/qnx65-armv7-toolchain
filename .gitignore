@@ -1,4 +1,5 @@
 .DS_Store
+._*
 installLog.txt
 
 # Go build outputs - make.bash regenerates these; only src/ + lib/ are vendored.

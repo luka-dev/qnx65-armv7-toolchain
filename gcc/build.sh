@@ -23,6 +23,11 @@ SRC=$(ls -d "$WORK"/gcc-8.*)
 bash "$PORT/apply.sh" "$SRC"
 
 cd "$WORK/obj"
+# Host compiler compatibility for Debian Trixie (GCC 14): GCC 8.5 predates
+# GCC 11's default C++17 and GCC 14's promoted C pointer/implicit errors.
+export CFLAGS="-O2 -Wno-error=incompatible-pointer-types -Wno-error=implicit-function-declaration -Wno-error=int-conversion"
+export CXXFLAGS="-O2 -std=gnu++11"
+
 # Match the compiler's Dinkum gates in configure probes and target builds.
 # GNU cmath owns classification and arithmetic overloads; raw QNX templates
 # would otherwise make the obsolete-isinf/isnan probes lie about libc symbols.
@@ -44,14 +49,13 @@ export CXXFLAGS_FOR_TARGET="-g -O2 $QNX_DINKUM_GATES"
 # use -static-libstdc++ if you need that.
 export LDFLAGS_FOR_TARGET='-Wl,-Bsymbolic'
 
-# Same flag set as the 4.9 build. configure probes the REAL gas/ld 2.19, so
-# feature macros (HAVE_GAS_DISCRIMINATOR, HAVE_GAS_CFI_SECTIONS_DIRECTIVE, ...)
-# come out right for the old binutils automatically.
+# configure probes the modern binutils (2.47) already installed in $QNX_HOST,
+# enabling LTO plugins, native UAL/CFI, and DWARF 4+.
 "$SRC"/configure \
   --target=$TGT --prefix="$PREFIX" --with-sysroot="$QNX_TARGET" \
   --with-gnu-as --with-gnu-ld \
   --with-arch=armv7-a --with-fpu=vfpv3-d16 --with-float=softfp \
-  --enable-languages=c,c++ \
+  --enable-languages=c,c++ --enable-lto \
   --enable-threads=posix --disable-tls --disable-libssp \
   --enable-__cxa_atexit --enable-shared --enable-static --disable-multilib \
   --disable-nls --disable-libstdcxx-pch \

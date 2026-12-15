@@ -94,6 +94,7 @@
    %{G:-G} \
    %{Qy:} %{!Qn:-Qy} \
    -m armnto --target2=rel \
+   -z max-page-size=4096 -z norelro --hash-style=sysv \
    -L%R/armle-v7/lib -L%R/armle-v7/usr/lib \
    %{!shared: --dynamic-linker /usr/lib/ldqnx.so.2}"
 
@@ -107,6 +108,10 @@
 #undef  LIB_SPEC
 #define LIB_SPEC "%{!shared:%{!symbolic:-lc -l:libc.a}}"
 
+#undef  LINK_SSP_SPEC
+#define LINK_SSP_SPEC \
+  "%{fstack-protector|fstack-protector-all|fstack-protector-strong|fstack-protector-explicit:-lssp}"
+
 /* QNX is a full unix; its headers already guard extern "C" themselves. */
 #define NO_IMPLICIT_EXTERN_C 1
 #define TARGET_POSIX_IO
@@ -116,6 +121,60 @@
 #define WCHAR_TYPE "unsigned int"
 #undef  WCHAR_TYPE_SIZE
 #define WCHAR_TYPE_SIZE 32
+
+#undef  SIG_ATOMIC_TYPE
+#define SIG_ATOMIC_TYPE "int"
+
+#undef  INT8_TYPE
+#define INT8_TYPE "signed char"
+#undef  INT16_TYPE
+#define INT16_TYPE "short int"
+#undef  INT32_TYPE
+#define INT32_TYPE "int"
+#undef  INT64_TYPE
+#define INT64_TYPE "long long int"
+#undef  UINT8_TYPE
+#define UINT8_TYPE "unsigned char"
+#undef  UINT16_TYPE
+#define UINT16_TYPE "short unsigned int"
+#undef  UINT32_TYPE
+#define UINT32_TYPE "unsigned int"
+#undef  UINT64_TYPE
+#define UINT64_TYPE "long long unsigned int"
+
+#undef  INT_LEAST8_TYPE
+#define INT_LEAST8_TYPE "signed char"
+#undef  INT_LEAST16_TYPE
+#define INT_LEAST16_TYPE "short int"
+#undef  INT_LEAST32_TYPE
+#define INT_LEAST32_TYPE "int"
+#undef  INT_LEAST64_TYPE
+#define INT_LEAST64_TYPE "long long int"
+#undef  UINT_LEAST8_TYPE
+#define UINT_LEAST8_TYPE "unsigned char"
+#undef  UINT_LEAST16_TYPE
+#define UINT_LEAST16_TYPE "short unsigned int"
+#undef  UINT_LEAST32_TYPE
+#define UINT_LEAST32_TYPE "unsigned int"
+#undef  UINT_LEAST64_TYPE
+#define UINT_LEAST64_TYPE "long long unsigned int"
+
+#undef  INT_FAST8_TYPE
+#define INT_FAST8_TYPE "signed char"
+#undef  INT_FAST16_TYPE
+#define INT_FAST16_TYPE "short int"
+#undef  INT_FAST32_TYPE
+#define INT_FAST32_TYPE "int"
+#undef  INT_FAST64_TYPE
+#define INT_FAST64_TYPE "long long int"
+#undef  UINT_FAST8_TYPE
+#define UINT_FAST8_TYPE "unsigned char"
+#undef  UINT_FAST16_TYPE
+#define UINT_FAST16_TYPE "short unsigned int"
+#undef  UINT_FAST32_TYPE
+#define UINT_FAST32_TYPE "unsigned int"
+#undef  UINT_FAST64_TYPE
+#define UINT_FAST64_TYPE "long long unsigned int"
 
 /* intptr_t/uintptr_t, matching QNX's <stdint.h> (_Intptrt/_Uintptrt are
    int/unsigned int in pointer mode - 32-bit here). Without these the
@@ -142,30 +201,21 @@
 
 /* Target-default option fixups, run from arm.c's arm_option_override() (which
    invokes SUBTARGET_OVERRIDE_OPTIONS before calling
-   arm_option_override_internal, where unaligned_access is resolved). Each only
+   arm_option_override_internal, where unaligned_access is resolved). Only
    sets a default when the user did NOT pass the option, so an explicit flag
    always wins.
 
-   1. -g -> DWARF 3, not GCC 8's DWARF 4: the SDP's binutils 2.19
-      readelf/objdump/addr2line (and any gdb on that BFD) only read DWARF <= 3 -
-      DWARF 4 makes them warn "unsupported version 4" and drop file:line. DWARF 3
-      (not 2) keeps the richer info 2.19 still reads. Only the *version* changes;
-      -g isn't forced, and it never touches the emitted code (debug lives in
-      non-loadable .debug_* sections the target never maps).
-
-   2. -mno-unaligned-access by default (strict alignment): GCC 8 defaults ARMv7
-      to -munaligned-access and will emit single misaligned ldr/str (and set
-      __ARM_FEATURE_UNALIGNED). QNX 6.5 runs with SCTLR.A=1, where a misaligned
-      access faults - so that codegen crashes on device (measured: Rust fmt LUT
-      SIGBUS before +strict-align). Unlike 4.9's '== 2' sentinel, GCC 8's
-      arm_option_override_internal recomputes the default whenever
-      opts_set->x_unaligned_access is false - so ALSO mark it set, making the
-      forced 0 stick exactly as if the user passed -mno-unaligned-access. */
+   -mno-unaligned-access by default (strict alignment): GCC 8 defaults ARMv7
+   to -munaligned-access and will emit single misaligned ldr/str (and set
+   __ARM_FEATURE_UNALIGNED). QNX 6.5 runs with SCTLR.A=1, where a misaligned
+   access faults - so that codegen crashes on device (measured: Rust fmt LUT
+   SIGBUS before +strict-align). GCC 8's arm_option_override_internal
+   recomputes the default whenever opts_set->x_unaligned_access is false - so
+   ALSO mark it set, making the forced 0 stick exactly as if the user passed
+   -mno-unaligned-access. */
 #undef  SUBTARGET_OVERRIDE_OPTIONS
 #define SUBTARGET_OVERRIDE_OPTIONS			\
   do {							\
-    if (!global_options_set.x_dwarf_version)		\
-      global_options.x_dwarf_version = 3;		\
     if (!global_options_set.x_unaligned_access)		\
       {							\
 	global_options.x_unaligned_access = 0;		\

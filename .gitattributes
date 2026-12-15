@@ -1,0 +1,26 @@
+* text=auto
+*.sh text eol=lf
+*.py text eol=lf
+*.cmake text eol=lf
+*.ini text eol=lf
+*.json text eol=lf
+*.toml text eol=lf
+*.h text eol=lf
+*.c text eol=lf
+*.cpp text eol=lf
+*.rs text eol=lf
+*.go text eol=lf
+*.md text eol=lf
+Dockerfile text eol=lf
+docker-bake.hcl text eol=lf
+*.bat text eol=crlf
+*.a binary
+*.o binary
+*.so binary
+*.so.* binary
+*.bin binary
+*.zip binary
+*.tar binary
+*.gz binary
+*.bz2 binary
+*.xz binary
