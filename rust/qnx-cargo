@@ -1,17 +1,31 @@
 #!/bin/sh
 # One entry point for ANY cargo invocation targeting QNX 6.5 armv7:
-#   qnx-cargo build -p mycrate [--manifest-path ...] [...]
-# Sets the cross environment, guarantees the libc nto-arm port is applied to
-# whatever CARGO_HOME the caller chose (apply_std_port.sh self-seeds a fresh
-# registry), folds in the build-std flags, and verifies the port afterwards.
-#
-# build-std (build_std.sh) remains the porcelain for "build this crate dir";
-# this is the plumbing for callers that need their own cargo arguments
-# (workspaces, several crates, custom CARGO_TARGET_DIR).
+#   qnx-cargo build [-p mycrate] [--manifest-path ...] [--debug|--profile ...]
+#   qnx-cargo check [...]
+# Sets the cross environment, overrides crates.io `libc` via [patch.crates-io]
+# to the baked QNX 6.5 armv7 libc crate (/opt/rust/libc-qnx65) so any CARGO_HOME
+# or Cargo.lock works without mutating the registry cache, and folds in the
+# required build-std / json-target-spec flags.
 set -eu
 
+if [ "$#" -lt 1 ]; then
+    echo "usage: $(basename "$0") <cargo-subcommand> [args...]" >&2
+    exit 2
+fi
+
 HERE="$(cd "$(dirname "$0")" && pwd)"
+# Follow symlink if invoked as /usr/local/bin/qnx-cargo
+if [ ! -f "$HERE/rust-toolchain.toml" ] && [ -L "$0" ]; then
+    HERE="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
+fi
+
 TOOLCHAIN=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' "$HERE/rust-toolchain.toml")
+LIBC_PATH="$HERE/libc-qnx65"
+
+if [ ! -f "$LIBC_PATH/src/unix/nto/arch/arm.rs" ] && [ ! -f "$LIBC_PATH/src/unix/nto/arm.rs" ]; then
+    echo "qnx-cargo: patched libc crate missing at $LIBC_PATH" >&2
+    exit 1
+fi
 
 export RUSTUP_HOME="${RUSTUP_HOME:-/opt/rustup}"
 export PATH="$RUSTUP_HOME/toolchains/$TOOLCHAIN-x86_64-unknown-linux-gnu/bin:$HERE:/opt/qnx650/host/linux/x86/usr/bin:$PATH"
@@ -19,21 +33,45 @@ export RUSTFLAGS="${RUSTFLAGS:--C linker=$HERE/qnx-cc}"
 export CC="${CC:-arm-unknown-nto-qnx6.5.0eabi-gcc}"
 export AR="${AR:-arm-unknown-nto-qnx6.5.0eabi-ar}"
 
-# The port is calibrated to the pinned nightly; apply is idempotent and
-# self-seeding, so a caller-owned CARGO_HOME is safe.
-bash "$HERE/port/apply_std_port.sh" >/dev/null
-
 command="$1"
 shift
-cargo "$command" \
-    -Z build-std=std,panic_abort -Z build-std-features= -Z json-target-spec \
-    --target "$HERE/armv7-unknown-nto-qnx650.json" --release "$@"
 
-# Loud post-check: if something re-extracted pristine libc mid-build the
-# binary is silently wrong for 32-bit time_t; refuse to call that success.
-CARGO="${CARGO_HOME:-$HOME/.cargo}"
-ARM_RS=$(find "$CARGO/registry/src" -maxdepth 7 -path '*libc-0.2.185/src/unix/nto/arm.rs' 2>/dev/null | head -1)
-[ -n "$ARM_RS" ] || {
-    echo "qnx-cargo: libc nto-arm port missing after build; rerun apply_std_port.sh" >&2
-    exit 1
-}
+# Preserve historical default (--release for build/rustc) unless the caller
+# explicitly requested --debug, --release, or --profile. Non-build subcommands
+# (metadata, tree, fetch, etc.) don't get --release or --target forced.
+case "$command" in
+    build|check|clippy|rustc|test)
+        want_release=0
+        [ "$command" = "build" ] || [ "$command" = "rustc" ] && want_release=1
+        explicit_profile=0
+        set -- "$@" __QNX_END__
+        while [ "$1" != "__QNX_END__" ]; do
+            arg="$1"; shift
+            case "$arg" in
+                --debug)
+                    explicit_profile=1
+                    want_release=0
+                    ;;
+                --release|--profile|--profile=*)
+                    explicit_profile=1
+                    set -- "$@" "$arg"
+                    ;;
+                *)
+                    set -- "$@" "$arg"
+                    ;;
+            esac
+        done
+        shift # drop __QNX_END__
+        if [ "$want_release" = 1 ] && [ "$explicit_profile" = 0 ]; then
+            set -- --release "$@"
+        fi
+        exec cargo "$command" \
+            --config "patch.crates-io.libc.path=\"$LIBC_PATH\"" \
+            -Z build-std=std,panic_abort -Z build-std-features= -Z json-target-spec \
+            --target "$HERE/armv7-unknown-nto-qnx650.json" "$@"
+        ;;
+    *)
+        exec cargo "$command" \
+            --config "patch.crates-io.libc.path=\"$LIBC_PATH\"" "$@"
+        ;;
+esac
