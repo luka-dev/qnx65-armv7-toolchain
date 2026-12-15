@@ -23,7 +23,7 @@ set -eu
 UPDATE=0
 [ "${1:-}" = --update ] && { UPDATE=1; shift; }
 HERE=$(cd "$(dirname "$0")" && pwd)
-IMG=qnx65-armv7-toolchain
+IMG="${QNX_IMAGE:-qnx65-armv7-toolchain}"
 GCC_VER=8.5.0
 CACHE="$HERE/.cache"
 SUITE="$CACHE/gcc-$GCC_VER/libstdc++-v3/testsuite"
@@ -33,7 +33,7 @@ BASE="$HERE/baseline"; mkdir -p "$BASE"
     echo ">> extracting libstdc++ testsuite"
     tar -C "$CACHE" -xf "$CACHE/gcc-$GCC_VER.tar.xz" "gcc-$GCC_VER/libstdc++-v3/testsuite"; }
 
-[ $# -eq 0 ] && set -- 4.9 8.5
+[ $# -eq 0 ] && set -- 8.5 15
 RES="$CACHE/cxxresults"; rm -rf "$RES"; mkdir -p "$RES"
 
 for v in "$@"; do

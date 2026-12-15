@@ -16,16 +16,16 @@
 # Runs inside the :8.5 image, the only one carrying both assemblers.
 #   tests/asm-ab.sh [binutils-version]     (default 2.38, the one we ship)
 set -eu
-VER=${1:-2.38}
-IMG=qnx65-armv7-toolchain:8.5
+VER=${1:-2.47}
+IMG="${QNX_IMAGE:-qnx65-armv7-toolchain}:${QNX_VARIANT:-15}"
 docker image inspect "$IMG" >/dev/null 2>&1 || {
-    echo "$IMG not built - run: host-scripts/qnx-run.sh build 8.5" >&2; exit 1; }
+    echo "$IMG not built - run: host-scripts/qnx-run.sh build 15" >&2; exit 1; }
 
 exec docker run --rm --platform=linux/amd64 -e VER="$VER" "$IMG" sh -c '
 # NOT set -e: an assembler rejecting a test is normal data here, not an error.
 set -u
 B=/opt/qnx650/host/linux/x86/usr/bin/arm-unknown-nto-qnx6.5.0eabi
-A19=$B-as-2.19; A38=$B-as-2.38; OD=$B-objdump
+A19=$B-as-2.19; A38=$B-as; OD=$B-objdump
 for t in "$A19" "$A38" "$OD"; do
     [ -x "$t" ] || { echo "missing $t" >&2; exit 1; }
 done

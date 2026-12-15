@@ -1,35 +1,31 @@
 #!/bin/sh
-# Build a QNX IFS boot image with mkifs inside the qnx65-armv7-toolchain container.
+# Build a QNX IFS boot image with mkifs inside the toolchain container.
 #
-#   ./qnx-mkifs.sh <build-file> <output.bin> [extra mkifs args]
+#   ./qnx-mkifs.sh [-V<tag>] <build-file> <output.bin> [extra mkifs args...]
 #
-# Run it from the directory that holds the build file and its inputs - that dir
-# is mounted as /src, so paths inside the build file must be /src/... (or point
-# into the image's own /opt/qnx650 SDP).
-#
-# Why this exists rather than calling qnx-run.sh directly: mkifs build files
-# carry a `[linker=...]` spec that literally invokes `qcc`, which this image
-# replaced with GCC. tools/qcc/bin/qcc translates that. This script mounts
-# tools/ at runtime so the CURRENT shim is always used - a full image rebuild
-# recompiles GCC from source (tens of minutes), which you do not want in the
-# edit/build loop. Bake it in (`qnx-run.sh build`) only once it settles.
-#
-# Companion: dumpifs (in the same image) extracts an existing image, so you can
-# rebuild a working boot image with one file added:
-#   ./qnx-run.sh dumpifs -x /src/old.bin        # (pre-create the dirs first)
+# Mounts tools/ at runtime so the current qcc shim is always used without
+# rebuilding the image.
 set -eu
 
-[ $# -ge 2 ] || { echo "usage: $(basename "$0") <build-file> <output.bin> [mkifs args]" >&2; exit 2; }
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+REPO="$(cd "$SCRIPT_DIR/.." && pwd)"
+# shellcheck source=_qnx-image.sh
+. "$SCRIPT_DIR/_qnx-image.sh"
+
+TAG="${QNX_VARIANT:-}"
+case "${1:-}" in -V*) TAG=${1#-V}; shift ;; esac
+
+[ $# -ge 2 ] || { echo "usage: $(basename "$0") [-V<tag>] <build-file> <output.bin> [mkifs args...]" >&2; exit 2; }
 BUILD=$1; OUT=$2; shift 2
 
-IMG=qnx65-armv7-toolchain
-REPO="$(cd "$(dirname "$0")/.." && pwd)"
-PLAT=linux/amd64
+qnx_resolve_image "$TAG" || exit 1
 
-docker image inspect "$IMG" >/dev/null 2>&1 || \
-    { echo "image $IMG missing - run: $(dirname "$0")/qnx-run.sh build" >&2; exit 1; }
-
-exec docker run --rm --platform="$PLAT" \
-    -v "$PWD":/src \
-    -v "$REPO/tools":/opt/tools \
-    "$IMG" sh -c "cd /src && mkifs $* '$BUILD' '$OUT' && ls -l '$OUT'"
+if [ "${QNX_HOST_UID:-0}" = "1" ]; then
+    exec docker run --rm --platform="$QNX_PLAT" \
+        -u "$(id -u):$(id -g)" -e HOME=/tmp \
+        -v "$PWD":/src -v "$REPO/tools":/opt/tools \
+        "$QNX_IMG_REF" sh -ec 'cd /src && b=$1 o=$2; shift 2; mkifs "$@" "$b" "$o" && ls -l "$o"' _ "$BUILD" "$OUT" "$@"
+fi
+exec docker run --rm --platform="$QNX_PLAT" \
+    -v "$PWD":/src -v "$REPO/tools":/opt/tools \
+    "$QNX_IMG_REF" sh -ec 'cd /src && b=$1 o=$2; shift 2; mkifs "$@" "$b" "$o" && ls -l "$o"' _ "$BUILD" "$OUT" "$@"

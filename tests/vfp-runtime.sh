@@ -11,11 +11,12 @@
 # assembler differs. Anything that differs in the output is the assembler.
 set -eu
 HERE=$(cd "$(dirname "$0")" && pwd)
-IMG=qnx65-armv7-toolchain:8.5
+VAR=${1:-15}
+IMG="${QNX_IMAGE:-qnx65-armv7-toolchain}:$VAR"
 W=$(mktemp -d); trap 'rm -rf "$W"' EXIT
 cp "$HERE/vfp-mla.c" "$W/vfp.c"
 
-docker run --rm --platform=linux/amd64 -v "$W":/w -w /w "$IMG" sh -c '
+docker run --rm --platform=linux/amd64 -u "$(id -u):$(id -g)" -v "$W":/w -w /w "$IMG" sh -c '
 set -e
 G=arm-unknown-nto-qnx6.5.0eabi
 F="-O2 -march=armv7-a -mfpu=vfpv3-d16 -mfloat-abi=softfp"
@@ -28,7 +29,7 @@ $G-as-2.19 -march=armv7-a -mfpu=vfpv3-d16 -mfloat-abi=softfp -meabi=5 vfp.s -o o
 $G-gcc old.o -o old
 ' >/dev/null 2>&1 || { echo "build step failed" >&2; exit 1; }
 
-echo "--- built with gas 2.38 (what we ship) ---"
+echo "--- built with binutils 2.47 gas (what we ship, :$VAR) ---"
 good_out=$("$HERE/qemu-run.sh" "$W/good")
 echo "$good_out" | sed 's/^/  /'
 echo "--- same code assembled by the SDP's gas 2.19 ---"

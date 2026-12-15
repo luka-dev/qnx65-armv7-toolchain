@@ -1,13 +1,26 @@
 #!/bin/sh
 # Cross-drive CMake for QNX 6.5 armle-v7 in the toolchain image. Run from the
 # project dir (cwd -> /src):
-#   qnx-cmake -S . -B build      # configure (QNX toolchain file auto-added)
-#   qnx-cmake --build build      # build
-# The toolchain file is injected only on a configure invocation.
-IMG=qnx65-armv7-toolchain
-docker image inspect "$IMG" >/dev/null 2>&1 || { echo "image '$IMG' missing - run host-scripts/qnx-run.sh build" >&2; exit 1; }
-case " $* " in
-    *" --build "*|*" --install "*|*" --version "*|*" -E "*) TC= ;;
-    *) TC=-DCMAKE_TOOLCHAIN_FILE=/opt/qnx-cross/qnx-armv7.cmake ;;
-esac
-exec docker run --rm --platform=linux/amd64 -v "$PWD":/src "$IMG" cmake $TC "$@"
+#   qnx-cmake [-V<tag>] -S . -B build      # configure (toolchain file auto-added)
+#   qnx-cmake [-V<tag>] --build build      # build
+set -eu
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+# shellcheck source=_qnx-image.sh
+. "$SCRIPT_DIR/_qnx-image.sh"
+
+TAG="${QNX_VARIANT:-}"
+case "${1:-}" in -V*) TAG=${1#-V}; shift ;; esac
+qnx_resolve_image "$TAG" || exit 1
+
+TC=-DCMAKE_TOOLCHAIN_FILE=/opt/qnx-cross/qnx-armv7.cmake
+for arg in "$@"; do
+    case "$arg" in
+        --build|--install|--version|-E|--open|--find-package) TC=; break ;;
+    esac
+done
+
+if [ "${QNX_HOST_UID:-0}" = "1" ]; then
+    exec docker run --rm --platform="$QNX_PLAT" -u "$(id -u):$(id -g)" -e HOME=/tmp \
+        -v "$PWD":/src "$QNX_IMG_REF" cmake ${TC:+"$TC"} "$@"
+fi
+exec docker run --rm --platform="$QNX_PLAT" -v "$PWD":/src "$QNX_IMG_REF" cmake ${TC:+"$TC"} "$@"

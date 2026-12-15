@@ -1,10 +1,20 @@
 #!/bin/sh
 # Cross-./configure an autotools project for QNX 6.5 armle-v7 in the toolchain
 # image. Run from the project dir (cwd -> /src):
-#   qnx-configure [configure args...]
-# Sets CONFIG_SITE (pre-answers the cross run-tests) and --host for you; extra
-# args pass straight to ./configure.
-IMG=qnx65-armv7-toolchain
-docker image inspect "$IMG" >/dev/null 2>&1 || { echo "image '$IMG' missing - run host-scripts/qnx-run.sh build" >&2; exit 1; }
-exec docker run --rm --platform=linux/amd64 -v "$PWD":/src "$IMG" \
+#   qnx-configure [-V<tag>] [configure args...]
+set -eu
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+# shellcheck source=_qnx-image.sh
+. "$SCRIPT_DIR/_qnx-image.sh"
+
+TAG="${QNX_VARIANT:-}"
+case "${1:-}" in -V*) TAG=${1#-V}; shift ;; esac
+qnx_resolve_image "$TAG" || exit 1
+
+if [ "${QNX_HOST_UID:-0}" = "1" ]; then
+    exec docker run --rm --platform="$QNX_PLAT" -u "$(id -u):$(id -g)" -e HOME=/tmp \
+        -v "$PWD":/src "$QNX_IMG_REF" \
+        sh -c 'CONFIG_SITE=/opt/qnx-cross/config.site ./configure --host=arm-unknown-nto-qnx6.5.0eabi "$@"' sh "$@"
+fi
+exec docker run --rm --platform="$QNX_PLAT" -v "$PWD":/src "$QNX_IMG_REF" \
     sh -c 'CONFIG_SITE=/opt/qnx-cross/config.site ./configure --host=arm-unknown-nto-qnx6.5.0eabi "$@"' sh "$@"

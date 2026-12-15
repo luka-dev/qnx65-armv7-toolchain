@@ -1,17 +1,45 @@
 #!/bin/sh
-# Flag QNX ELFs that will be *silently dropped* by the loader on a device/IFS -
-# the classic "C++ preload/mkifs graft loads nothing, no output". Run it on a
-# .so (or executable) before grafting:
-#   qnx-check-so mod.so [more.so ...]
-# Warns on two conditions that both fail silently at load time:
-#   1. a libstdc++.so.6 DT_NEEDED   -> the image must ship that lib, else drop.
-#   2. undefined C++ runtime symbols (operator new/delete, std::*) left dangling
-#      -> happens when a new/STL module was linked with `gcc -shared`.
+# Flag QNX ELFs that will be silently dropped or collide at load time on a
+# stock QNX 6.5 / MHI2Q device:
+#   qnx-check-so [-V<tag>] [--stock44] <elf> [elf...]
+#
+# Default checks (for self-contained binaries / preloads / dlopen plugins):
+#   1. DT_NEEDED libstdc++.so.6 -> warns unless --stock44 (ship libstdc++.so.6
+#      or relink -static-libstdc++ -static-libgcc -Wl,--exclude-libs,ALL).
+#   2. Undefined C++ runtime symbols when libstdc++.so.6 is absent.
+#   3. Defined C++ runtime symbols leaked into .dynsym when libstdc++.so.6 is
+#      absent (happens when linking -static-libstdc++ without
+#      -Wl,--exclude-libs,ALL; collides with stock libstdc++.so.6.0.13 inside
+#      a 4.4 host app!).
+#
+# --stock44 mode (for C++ plugins dynamically linked against the stock QNX 6.5
+#   libstdc++.so.6.0.13): verifies no symbol versions newer than GLIBCXX_3.4.13
+#   or CXXABI_1.3.3 are required.
+#
 # Exit: 0 clean, 1 warnings found, 2 usage/not-found.
-IMG=qnx65-armv7-toolchain
-[ $# -ge 1 ] || { echo "usage: $(basename "$0") <elf> [elf...]" >&2; exit 2; }
-docker image inspect "$IMG" >/dev/null 2>&1 || { echo "image '$IMG' missing - run host-scripts/qnx-run.sh build" >&2; exit 1; }
-exec docker run --rm --platform=linux/amd64 -v "$PWD":/src -w /src "$IMG" sh -c '
+set -eu
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+# shellcheck source=_qnx-image.sh
+. "$SCRIPT_DIR/_qnx-image.sh"
+
+TAG="${QNX_VARIANT:-}"
+STOCK44=0
+while [ $# -gt 0 ]; do
+    case "$1" in
+        -V*)       TAG=${1#-V}; shift ;;
+        --stock44) STOCK44=1; shift ;;
+        -h|--help)
+            echo "usage: $(basename "$0") [-V<tag>] [--stock44] <elf> [elf...]" >&2
+            exit 0 ;;
+        *) break ;;
+    esac
+done
+
+[ $# -ge 1 ] || { echo "usage: $(basename "$0") [-V<tag>] [--stock44] <elf> [elf...]" >&2; exit 2; }
+qnx_resolve_image "$TAG" || exit 1
+
+exec docker run --rm --platform="$QNX_PLAT" -v "$PWD":/src -w /src \
+    -e STOCK44="$STOCK44" "$QNX_IMG_REF" sh -c '
 RE=arm-unknown-nto-qnx6.5.0eabi-readelf
 NM=arm-unknown-nto-qnx6.5.0eabi-nm
 rc=0
@@ -21,17 +49,32 @@ for f in "$@"; do
   need=$($RE -d "$f" 2>/dev/null | sed -n "s/.*Shared library: \[\(.*\)\]/\1/p")
   echo "  NEEDED: $(echo $need)"
   w=0
-  if echo "$need" | grep -q "^libstdc++"; then
-    # depends on libstdc++.so.6: fine only if the image ships it (else silent drop)
-    echo "  WARN: needs libstdc++.so.6 - ship it in the image, or relink"
-    echo "        g++ -shared -static-libstdc++ -static-libgcc"; w=1
+  if [ "$STOCK44" = 1 ]; then
+    badver=$($RE -V "$f" 2>/dev/null | grep -oE "(GLIBCXX_3\.4\.([1-9][4-9]|[2-9][0-9])|CXXABI_1\.3\.([4-9]|[1-9][0-9])|GLIBCXX_3\.[5-9]|CXXABI_1\.[4-9])" | sort -u || true)
+    if [ -n "$badver" ]; then
+      echo "  WARN: requires symbol versions newer than stock QNX 6.5 libstdc++.so.6.0.13 (GCC 4.4.2):"
+      echo "$badver" | sed "s/^/          /"
+      w=1
+    fi
+  elif echo "$need" | grep -q "^libstdc++"; then
+    echo "  WARN: needs libstdc++.so.6 - ship toolchain libstdc++.so.6 in the image, or relink:"
+    echo "        g++ -shared -fPIC -fvisibility=hidden -static-libstdc++ -static-libgcc -Wl,--exclude-libs,ALL"
+    w=1
   else
-    # no libstdc++ dependency: any undefined C++ runtime symbol has no provider
-    # (typical when a new/STL module was linked with plain gcc -shared)
-    dang=$($NM -D -u "$f" 2>/dev/null | grep -oE "_Zn[wa][jm]|_Zd[la]Pv|_ZNSt[0-9A-Za-z_]+|_ZSt[0-9A-Za-z_]+" | sort -u)
-    [ -n "$dang" ] && {
+    dang=$($NM -D -u "$f" 2>/dev/null | grep -oE "_Zn[wa][jm]|_Zd[la]Pv|_ZNSt[0-9A-Za-z_]+|_ZSt[0-9A-Za-z_]+" | sort -u || true)
+    if [ -n "$dang" ]; then
       echo "  WARN: undefined C++ runtime symbols, no libstdc++ to resolve them (fails at load):"
-      echo "$dang" | sed "s/^/          /"; w=1; }
+      echo "$dang" | sed "s/^/          /"
+      w=1
+    fi
+    leaked=$($NM -D --defined-only "$f" 2>/dev/null | awk "\$2 ~ /^[TVWBDGR]\$/ {print \$3}" | grep -E "^(_ZNSt|_ZSt|__cxa_throw|__cxa_begin_catch)" | head -n 10 || true)
+    if [ -n "$leaked" ]; then
+      echo "  WARN: statically-linked libstdc++ symbols leaked into .dynsym (can collide with stock 4.4 libstdc++.so.6.0.13):"
+      echo "$leaked" | sed "s/^/          /"
+      echo "        fix: add -fvisibility=hidden -fvisibility-inlines-hidden -Wl,--exclude-libs,ALL"
+      echo "             (and a version script { global: <your_exports>; local: *; }; for templates)"
+      w=1
+    fi
   fi
   [ $w = 0 ] && echo "  ok" || rc=1
 done

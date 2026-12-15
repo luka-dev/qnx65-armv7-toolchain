@@ -16,14 +16,22 @@
 #       limit       stop after N tests (0 = all), default 0
 set -eu
 HERE=$(cd "$(dirname "$0")" && pwd)
-VAR=${1:-8.5}; BATCH=${2:-200}; LIMIT=${3:-0}
-IMG=qnx65-armv7-toolchain:$VAR
+VAR=${1:-15}; BATCH=${2:-200}; LIMIT=${3:-0}
+BASE_IMG="${QNX_IMAGE:-qnx65-armv7-toolchain}"
+IMG="$BASE_IMG:$VAR"
+QEMU_IMG="${QNX_QEMU_IMAGE:-$BASE_IMG:qemu}"
 GCC_VER=8.5.0
 CACHE="$HERE/.cache"
 SUITE="$CACHE/gcc-$GCC_VER/gcc/testsuite/gcc.c-torture/execute"
 Q="$HERE/qemu"
 [ -d "$SUITE" ] || { echo "suite missing - run tests/c-torture.sh first" >&2; exit 1; }
-command -v qemu-system-arm >/dev/null || { echo "qemu-system-arm not installed" >&2; exit 1; }
+if command -v qemu-system-arm >/dev/null 2>&1; then
+    USE_DOCKER_QEMU=0
+elif docker image inspect "$QEMU_IMG" >/dev/null 2>&1; then
+    USE_DOCKER_QEMU=1
+else
+    echo "qemu-system-arm not installed and $QEMU_IMG not built (run: host-scripts/qnx-run.sh build qemu)" >&2; exit 1
+fi
 
 WORK=$(mktemp -d)
 # RUNTIME_KEEP=<dir> preserves the batch dirs (build logs, IFS, qemu output).
@@ -44,8 +52,9 @@ sum_pass=0; sum_fail=0; sum_build=0; sum_nobuild=0; nb=0
 run_batch() {
     b=$1
     nb=$((nb+1)); B="$WORK/b$nb"; mkdir -p "$B"
-    docker run --rm --platform=linux/amd64 -v "$SUITE":/suite:ro -v "$b":/list:ro \
-        -v "$B":/out -v "$HERE/runtime-inner.sh":/inner.sh:ro -e OPT="${OPT:--O2}" \
+    case "$VAR" in 15|latest) V_OPT="${OPT:--O2} -std=gnu17 -fpermissive" ;; *) V_OPT="${OPT:--O2}" ;; esac
+    docker run --rm --platform=linux/amd64 -u "$(id -u):$(id -g)" -v "$SUITE":/suite:ro -v "$b":/list:ro \
+        -v "$B":/out -v "$HERE/runtime-inner.sh":/inner.sh:ro -e OPT="$V_OPT" \
         "$IMG" /inner.sh /list /out > "$B/build.log" 2>&1
     built=$(sed -n 's/^built=//p' "$B/build.log")
     nobuild=$(( $(wc -l < "$b" | tr -d ' ') - built ))
@@ -77,7 +86,7 @@ run_batch() {
         for f in "$B"/t_*; do [ -f "$f" ] && basename "$f"; done
     } > "$B/test.build"
 
-    docker run --rm --platform=linux/amd64 -v "$B":/w -w /w "$IMG" sh -c '
+    docker run --rm --platform=linux/amd64 -u "$(id -u):$(id -g)" -v "$B":/w -w /w "$IMG" sh -c '
 T=/opt/qnx650/target/qnx6/armle-v7
 cp $T/lib/libc.so.3 $T/lib/libm.so.2 $T/lib/libsocket.so.3 $T/bin/ksh $T/boot/sys/procnto-smp /w/
 export MKIFS_PATH=/w:$T/boot/sys:$T/bin:$T/lib:$T/usr/lib
@@ -85,12 +94,17 @@ mkifs test.build ifs.bin' > "$B/mkifs.log" 2>&1
     [ -f "$B/ifs.bin" ] || { echo "  batch $nb: mkifs failed"; tail -3 "$B/mkifs.log"; continue; }
 
     mkdir -p "$B/fat"; mv "$B/ifs.bin" "$B/fat/"
-    ( printf '\n'; sleep 4; printf 'virtio scan\n'; sleep 2
-      printf 'fatload virtio 0:1 0x40200000 ifs.bin\n'; sleep 3
-      printf 'go 0x40200000\n'; sleep "${RUN_SECS:-120}" ) | \
-      timeout "${RUN_TIMEOUT:-200}" qemu-system-arm -M virt -m 1024 -cpu cortex-a15 \
-        -bios "$Q/u-boot.bin" -drive file=fat:rw:"$B/fat",format=raw,media=disk \
-        -display none -serial stdio > "$B/qemu.log" 2>&1 || true
+    if [ "$USE_DOCKER_QEMU" = 0 ]; then
+        RUN_SECS="${RUN_SECS:-90}" IDLE_SECS="${IDLE_SECS:-8}" RUN_TIMEOUT="${RUN_TIMEOUT:-180}" \
+            python3 "$HERE/qemu-batch-drive.py" "$Q/u-boot.bin" "$B/fat" "$B/qemu.log" || true
+    else
+        docker run --rm --platform=linux/amd64 -u "$(id -u):$(id -g)" \
+            --entrypoint python3 \
+            -v "$Q/u-boot.bin":/u-boot.bin:ro -v "$B/fat":/fat -v "$B":/out \
+            -v "$HERE/qemu-batch-drive.py":/drive.py:ro \
+            -e RUN_SECS="${RUN_SECS:-90}" -e IDLE_SECS="${IDLE_SECS:-8}" -e RUN_TIMEOUT="${RUN_TIMEOUT:-180}" \
+            "$QEMU_IMG" /drive.py /u-boot.bin /fat /out/qemu.log || true
+    fi
 
     if ! grep -q '@@BATCH-START@@' "$B/qemu.log"; then
         echo "  batch $nb: never booted"; continue

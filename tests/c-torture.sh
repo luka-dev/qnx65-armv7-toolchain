@@ -23,7 +23,7 @@ UPDATE=0
 [ "${1:-}" = --update ] && { UPDATE=1; shift; }
 HERE=$(cd "$(dirname "$0")" && pwd)
 BASE="$HERE/baseline"; mkdir -p "$BASE"
-IMG=qnx65-armv7-toolchain
+IMG="${QNX_IMAGE:-qnx65-armv7-toolchain}"
 GCC_VER=8.5.0
 CACHE="$HERE/.cache"
 TARBALL="$CACHE/gcc-$GCC_VER.tar.xz"
@@ -42,7 +42,7 @@ fi
 total=$(find "$SUITE" -maxdepth 1 -name '*.c' | wc -l | tr -d ' ')
 echo ">> suite: $total tests, flags: $OPT"
 
-[ $# -eq 0 ] && set -- 4.9 8.5
+[ $# -eq 0 ] && set -- 8.5 15
 RES="$CACHE/results"; rm -rf "$RES"; mkdir -p "$RES"
 built=""
 
@@ -50,7 +50,10 @@ for v in "$@"; do
     docker image inspect "$IMG:$v" >/dev/null 2>&1 || {
         echo "skip $v: image not built"; continue; }
     printf '%-6s ' "$v"
-    docker run --rm --platform=linux/amd64 -v "$SUITE":/suite:ro -e OPT="$OPT" \
+    # GCC 14+ defaults to -std=gnu23 and made -Wimplicit-int / -Wimplicit-function-declaration
+    # hard errors; use -std=gnu17 -fpermissive for GCC 8.5's historical K&R c-torture suite.
+    case "$v" in 15|latest) V_OPT="$OPT -std=gnu17 -fpermissive" ;; *) V_OPT="$OPT" ;; esac
+    docker run --rm --platform=linux/amd64 -v "$SUITE":/suite:ro -e OPT="$V_OPT" \
         "$IMG:$v" sh -c '
 cd /tmp && mkdir -p out && cd out
 CC=arm-unknown-nto-qnx6.5.0eabi-gcc
