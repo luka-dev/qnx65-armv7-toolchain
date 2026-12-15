@@ -106,7 +106,6 @@ RUN curl -fsSL "https://go.dev/dl/go${GO_VER}.src.tar.gz" -o /tmp/go-src.tar.gz 
 
 # --------------------------- rust-build: nightly + rust-src --------------------
 FROM qnx-sdp AS rust-build
-COPY rust/ /opt/rust/
 ENV RUSTUP_HOME=/opt/rustup CARGO_HOME=/opt/cargo
 ARG RUST_NIGHTLY=nightly-2026-12-15
 ARG RUST_LIBC_VER=0.2.191
@@ -116,6 +115,7 @@ RUN curl -fsSL https://sh.rustup.rs | \
     /opt/cargo/bin/rustup --version && \
     rm -rf /opt/cargo/registry/cache
 ENV PATH=/opt/cargo/bin:/opt/qnx650/host/linux/x86/usr/bin:/usr/bin:/bin
+COPY rust/ /opt/rust/
 RUN curl -fsSL "https://static.crates.io/crates/libc/libc-${RUST_LIBC_VER}.crate" -o /tmp/libc.crate && \
     echo "${RUST_LIBC_SHA256}  /tmp/libc.crate" | sha256sum -c - && \
     mkdir -p /opt/rust/libc-qnx65 && \
@@ -157,7 +157,14 @@ RUN cd /opt/rust/shim && \
     arm-unknown-nto-qnx6.5.0eabi-ar rcs libqnxunwind.a unwind_shim.o && \
     printf '#!/bin/sh\nexec /opt/rust/build_std.sh "$@"\n' > /usr/local/bin/build-std && \
     ln -sf /opt/rust/qnx-cargo /usr/local/bin/qnx-cargo && \
-    chmod +x /usr/local/bin/build-std /opt/rust/qnx-cargo /opt/rust/build_std.sh /opt/rust/qnx-cc
+    chmod +x /usr/local/bin/build-std /opt/rust/qnx-cargo /opt/rust/build_std.sh /opt/rust/qnx-cc && \
+    CARGO_TARGET_DIR=/tmp/warm-target \
+        qnx-cargo build --release --manifest-path /opt/rust/tests/stdhello/Cargo.toml && \
+    rm -rf /tmp/warm-target /opt/rust/tests/stdhello/Cargo.lock && \
+    chmod -R a+rX /opt/cargo && \
+    chmod a+rwx /opt/cargo && \
+    chmod -R a+rwX /opt/cargo/registry && \
+    find /opt/cargo -maxdepth 1 -name '.package-cache*' -exec chmod a+rw {} +
 
 # ------------------------------- full (:latest): :15 + Go + Rust ---------------
 FROM with-rust AS full

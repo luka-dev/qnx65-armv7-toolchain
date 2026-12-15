@@ -1459,14 +1459,68 @@ fn main() {
 }
 EOF
     drun sh -ec '
-        export CARGO_HOME=/w/c11/cargo
+        # 11a. Default pre-warmed /opt/cargo must build build-std crates completely offline
+        # with zero unused-patch warnings and zero [[patch.unused]] in Cargo.lock.
         for c in stdtest tortst nettest; do
-            qnx-cargo build --release --manifest-path "/w/c11/$c/Cargo.toml"
+            out=$(qnx-cargo build --release --offline --manifest-path "/w/c11/$c/Cargo.toml" 2>&1)
+            echo "$out"
+            echo "$out" | grep -q "was not used" && { echo "FAIL: unused patch warning in $c"; exit 1; }
+            grep -q "patch.unused" "/w/c11/$c/Cargo.lock" && { echo "FAIL: [[patch.unused]] in $c/Cargo.lock"; exit 1; }
         done
-        # Build extra in BOTH --debug and --release (with ThinLTO)!
-        qnx-cargo build --debug --manifest-path /w/c11/extra/Cargo.toml
-        qnx-cargo build --release --manifest-path /w/c11/extra/Cargo.toml
+        # Build extra in BOTH --debug and --release (with ThinLTO) offline!
+        qnx-cargo build --debug   --offline --manifest-path /w/c11/extra/Cargo.toml
+        qnx-cargo build --release --offline --manifest-path /w/c11/extra/Cargo.toml
+        grep -q "patch.unused" /w/c11/extra/Cargo.lock && { echo "FAIL: [[patch.unused]] in extra/Cargo.lock"; exit 1; }
     '
+    # 11b. --frozen (--locked --offline) on a read-only /rosrc:ro mount with --network=none (as host UID)!
+    out=$(docker run --rm --platform=linux/amd64 $UID_ARGS --network=none \
+        -v "$WORK/c11/extra":/rosrc:ro -v "$WORK":/w "$IMAGE" sh -ec '
+            CARGO_TARGET_DIR=/w/c11/ro-target \
+                qnx-cargo build --release --frozen --manifest-path /rosrc/Cargo.toml 2>&1
+        ')
+    echo "$out"
+    echo "$out" | grep -q "was not used" && { echo "FAIL: unused patch warning in --frozen /rosrc:ro"; return 1; }
+    [ -x "$WORK/c11/ro-target/armv7-unknown-nto-qnx650/release/rustdeep" ] || { echo "FAIL: missing ro-target rustdeep"; return 1; }
+
+    # 11c. Crate with direct crates.io libc dependency (unlocked + --locked on /rosrc:ro)
+    mkdir -p "$WORK/c11/libcdep/src"
+    cat > "$WORK/c11/libcdep/Cargo.toml" <<'EOF'
+[package]
+name = "libcdep"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+libc = "=0.2.191"
+EOF
+    cat > "$WORK/c11/libcdep/src/main.rs" <<'EOF'
+fn main() {
+    let pid = unsafe { libc::getpid() };
+    assert!(pid > 0, "bad pid: {pid}");
+    println!("RUST_LIBC_DEP=PASS pid={pid}");
+}
+EOF
+    drun sh -ec '
+        export CARGO_HOME=/w/c11/cargo
+        # Generate a genuine crates.io Cargo.lock for libc = 0.2.191
+        cargo generate-lockfile --manifest-path /w/c11/libcdep/Cargo.toml
+    '
+    docker run --rm --platform=linux/amd64 $UID_ARGS \
+        -v "$WORK/c11/libcdep":/rosrc:ro -v "$WORK":/w "$IMAGE" sh -ec '
+            export CARGO_HOME=/w/c11/cargo
+            CARGO_TARGET_DIR=/w/c11/libc-locked-target \
+                qnx-cargo build --release --locked --manifest-path /rosrc/Cargo.toml
+        '
+    out=$(QEMU_RUN_SECS=25 \
+          qrun "$WORK/c11/libc-locked-target/armv7-unknown-nto-qnx650/release/libcdep" "$IMAGE")
+    echo "$out" | grep -q "RUST_LIBC_DEP=PASS" || { echo "FAIL libcdep (--locked): $out"; return 1; }
+    drun sh -ec '
+        export CARGO_HOME=/w/c11/cargo
+        qnx-cargo build --release --manifest-path /w/c11/libcdep/Cargo.toml
+    '
+    out=$(QEMU_RUN_SECS=25 \
+          qrun "$WORK/c11/libcdep/target/armv7-unknown-nto-qnx650/release/libcdep" "$IMAGE")
+    echo "$out" | grep -q "RUST_LIBC_DEP=PASS" || { echo "FAIL libcdep (unlocked): $out"; return 1; }
     for c in stdtest tortst; do
         out=$(QNX_QEMU_SH=1 QNX_QEMU_RANDOM=1 QEMU_RUN_SECS=25 \
               qrun "$WORK/c11/$c/target/armv7-unknown-nto-qnx650/release/$c" "$IMAGE")

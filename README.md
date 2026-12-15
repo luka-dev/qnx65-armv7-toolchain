@@ -190,7 +190,8 @@ qnx-cargo build --release -p mycrate --manifest-path /src/Cargo.toml
 qnx-cargo build --debug   -p mycrate
 ```
 
-- `qnx-cargo` injects `--config 'patch.crates-io.libc.path="/opt/rust/libc-qnx65"'` so Cargo **never** mutates `CARGO_HOME/registry/src`; fresh/project-local `CARGO_HOME` caches work cleanly.
+- `build-std` resolves `libc` directly from `/opt/rust/libc-qnx65` (wired into rustlib's `library/*/Cargo.toml`) and `/opt/cargo/registry` is pre-warmed with the `build-std` dependencies during image build — so crates without a direct `libc` dependency build with zero `[patch.crates-io]` warnings, untouched `Cargo.lock`, and full `--locked` / `--frozen` / `--offline` / read-only `/src:ro` support.
+- Crates that **do** depend on crates.io `libc` (directly or transitively) are detected automatically by `qnx-cargo` (`[patch.crates-io]` when unlocked/writable; in-place registry patching when `--locked`/`--frozen` or `/src:ro`; override via `QNX_CARGO_PATCH_LIBC=0|1`).
 - Validated in QEMU: threads + `thread_local!` + `RwLock`/`Condvar`/`mpsc`, `fs` (including 32-bit `mtime`), `env::current_exe()`, `std::process::Command` + stdout pipes, TCP/UDP networking (`io-pkt-v4`), `--debug` & `--release` ThinLTO, C FFI via `build.rs`, and `staticlib` called from C hosts (link C host with `-Wl,--gc-sections /opt/rust/shim/libqnxunwind.a -lsocket -lm`).
 - `panic=abort` only (QNX 6.5 lacks `dl_iterate_phdr`).
 
@@ -330,5 +331,5 @@ tests/                run-all.sh, platform-audit.sh, emulator-audit.sh, go-stdli
 - **`dlopen()` / `LD_PRELOAD` C++ `.so` crashes at exit or is silently ignored:** link with `-fvisibility=hidden -static-libstdc++ -static-libgcc -Wl,--exclude-libs,ALL -Wl,-z,nodelete -Wl,--version-script=exports.map` and check with `./host-scripts/qnx-check-so mod.so`. Do not `dlclose()` static-`libstdc++` `.so`s on QNX 6.5.
 - **Strict alignment (`SCTLR.A=1`):** QNX 6.5 traps unaligned `ldr`/`str`. Both GCC (`-mno-unaligned-access`) and Rust (`+strict-align`) default to strict alignment. Raw unaligned pointer casts (`*(uint32_t*)(p+1)`) are still UB — use `memcpy` or `__attribute__((packed))`.
 - **CGO binary fails with `Could not load library libsocket.so.3`:** ensure `libsocket.so.3` from the sysroot is present on the target device.
-- **Rust `.json` target spec error:** always invoke via `build-std` or `qnx-cargo`, which pass `-Z json-target-spec`, `-Z build-std=std,panic_abort`, and the `libc` `[patch.crates-io]` override automatically.
+- **Rust `.json` target spec error:** always invoke via `build-std` or `qnx-cargo`, which pass `-Z json-target-spec` and `-Z build-std=std,panic_abort` automatically.
 - **Known header edge case:** QNX's `<xtgmath.h>` can collide with GNU `<complex>` if user code defines custom `arg`/`conj`/`pow` functions alongside `using namespace std;`; ordinary `<complex>` works cleanly.

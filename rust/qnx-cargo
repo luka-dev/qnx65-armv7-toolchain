@@ -2,10 +2,20 @@
 # One entry point for ANY cargo invocation targeting QNX 6.5 armv7:
 #   qnx-cargo build [-p mycrate] [--manifest-path ...] [--debug|--profile ...]
 #   qnx-cargo check [...]
-# Sets the cross environment, overrides crates.io `libc` via [patch.crates-io]
-# to the baked QNX 6.5 armv7 libc crate (/opt/rust/libc-qnx65) so any CARGO_HOME
-# or Cargo.lock works without mutating the registry cache, and folds in the
-# required build-std / json-target-spec flags.
+#
+# Sets the cross environment and folds in the required build-std /
+# json-target-spec flags.
+#
+# libc handling:
+#   - build-std resolves libc directly from /opt/rust/libc-qnx65 via path deps
+#     wired into rustlib's library/*/Cargo.toml, so crates that do NOT depend
+#     on libc need no [patch.crates-io] override at all (zero warnings, zero
+#     [[patch.unused]] in Cargo.lock, --locked / --frozen / /src:ro all work).
+#   - Crates that DO depend on crates.io libc get patched automatically:
+#     * writable/unlocked: --config 'patch.crates-io.libc.path="/opt/rust/libc-qnx65"'
+#     * --locked / --frozen / read-only /src: unpacked $CARGO_HOME/registry/src
+#       libc-0.2.* is patched in-place so Cargo.lock stays untouched.
+#   - Override with QNX_CARGO_PATCH_LIBC=0 (never) or 1 (always [patch.crates-io]).
 set -eu
 
 if [ "$#" -lt 1 ]; then
@@ -28,6 +38,7 @@ if [ ! -f "$LIBC_PATH/src/unix/nto/arch/arm.rs" ] && [ ! -f "$LIBC_PATH/src/unix
 fi
 
 export RUSTUP_HOME="${RUSTUP_HOME:-/opt/rustup}"
+export CARGO_HOME="${CARGO_HOME:-/opt/cargo}"
 export PATH="$RUSTUP_HOME/toolchains/$TOOLCHAIN-x86_64-unknown-linux-gnu/bin:$HERE:/opt/qnx650/host/linux/x86/usr/bin:$PATH"
 export RUSTFLAGS="${RUSTFLAGS:--C linker=$HERE/qnx-cc}"
 export CC="${CC:-arm-unknown-nto-qnx6.5.0eabi-gcc}"
@@ -36,42 +47,221 @@ export AR="${AR:-arm-unknown-nto-qnx6.5.0eabi-ar}"
 command="$1"
 shift
 
-# Preserve historical default (--release for build/rustc) unless the caller
-# explicitly requested --debug, --release, or --profile. Non-build subcommands
-# (metadata, tree, fetch, etc.) don't get --release or --target forced.
-case "$command" in
-    build|check|clippy|rustc|test)
-        want_release=0
-        [ "$command" = "build" ] || [ "$command" = "rustc" ] && want_release=1
-        explicit_profile=0
-        set -- "$@" __QNX_END__
-        while [ "$1" != "__QNX_END__" ]; do
-            arg="$1"; shift
-            case "$arg" in
-                --debug)
-                    explicit_profile=1
-                    want_release=0
-                    ;;
-                --release|--profile|--profile=*)
-                    explicit_profile=1
-                    set -- "$@" "$arg"
-                    ;;
-                *)
-                    set -- "$@" "$arg"
-                    ;;
-            esac
-        done
-        shift # drop __QNX_END__
-        if [ "$want_release" = 1 ] && [ "$explicit_profile" = 0 ]; then
-            set -- --release "$@"
+find_lockfile() {
+    dir="$1"
+    while :; do
+        if [ -f "$dir/Cargo.lock" ]; then
+            printf '%s\n' "$dir/Cargo.lock"
+            return 0
         fi
+        parent="$(dirname "$dir")"
+        [ "$parent" = "$dir" ] && return 1
+        dir="$parent"
+    done
+}
+
+lock_registry_libc_versions() {
+    awk '
+      /^\[\[/ {
+          if (in_pkg && is_libc && is_reg && ver != "") print ver
+          in_pkg = ($0 == "[[package]]")
+          is_libc = 0; is_reg = 0; ver = ""
+          next
+      }
+      in_pkg && $0 == "name = \"libc\"" { is_libc = 1 }
+      in_pkg && $0 ~ /^version = "/ {
+          ver = $0
+          sub(/^version = "/, "", ver)
+          sub(/"$/, "", ver)
+      }
+      in_pkg && $0 ~ /^source = "registry\+/ { is_reg = 1 }
+      END {
+          if (in_pkg && is_libc && is_reg && ver != "") print ver
+      }
+    ' "$1"
+}
+
+manifest_uses_libc() {
+    [ -f "$1" ] && grep -qE '(^[[:space:]]*libc[[:space:]]*=|^\[.*dependencies\.libc\])' "$1"
+}
+
+patch_registry_libc_vers() {
+    all_present=1
+    for ver in $1; do
+        ver_found=0
+        for d in "$CARGO_HOME"/registry/src/*/libc-$ver; do
+            [ -d "$d/src/unix/nto" ] || continue
+            ver_found=1
+            if [ ! -f "$d/src/unix/nto/arch/arm.rs" ] && [ ! -f "$d/src/unix/nto/arm.rs" ]; then
+                if [ -w "$d/src/unix/nto" ]; then
+                    bash "$HERE/port/apply_std_port.sh" --libc-only "$d" >/dev/null
+                fi
+            fi
+        done
+        [ "$ver_found" = 1 ] || all_present=0
+    done
+    [ "$all_present" = 1 ]
+}
+
+is_build_cmd=0
+want_release=0
+case "$command" in
+    build|rustc) is_build_cmd=1; want_release=1 ;;
+    check|clippy|test) is_build_cmd=1 ;;
+esac
+
+explicit_profile=0
+manifest_path=""
+is_locked=0
+is_offline=0
+after_dd=0
+expect_manifest=0
+
+set -- "$@" __QNX_END__
+while [ "$1" != "__QNX_END__" ]; do
+    arg="$1"; shift
+    if [ "$expect_manifest" = 1 ]; then
+        manifest_path="$arg"
+        expect_manifest=0
+        set -- "$@" "$arg"
+        continue
+    fi
+    if [ "$after_dd" = 1 ]; then
+        set -- "$@" "$arg"
+        continue
+    fi
+    case "$arg" in
+        --)
+            after_dd=1
+            set -- "$@" "$arg"
+            ;;
+        --debug)
+            if [ "$is_build_cmd" = 1 ]; then
+                explicit_profile=1
+                want_release=0
+            else
+                set -- "$@" "$arg"
+            fi
+            ;;
+        --release|--profile|--profile=*)
+            explicit_profile=1
+            set -- "$@" "$arg"
+            ;;
+        --manifest-path)
+            expect_manifest=1
+            set -- "$@" "$arg"
+            ;;
+        --manifest-path=*)
+            manifest_path="${arg#--manifest-path=}"
+            set -- "$@" "$arg"
+            ;;
+        --locked)
+            is_locked=1
+            set -- "$@" "$arg"
+            ;;
+        --frozen)
+            is_locked=1
+            is_offline=1
+            set -- "$@" "$arg"
+            ;;
+        --offline)
+            is_offline=1
+            set -- "$@" "$arg"
+            ;;
+        *)
+            set -- "$@" "$arg"
+            ;;
+    esac
+done
+shift # drop __QNX_END__
+
+# Decide whether the user crate graph depends on crates.io `libc` and how to
+# supply the QNX 6.5 armv7 port without breaking --locked / read-only /src.
+patch_mode="${QNX_CARGO_PATCH_LIBC:-auto}"
+use_patch_config=0
+
+case "$patch_mode" in
+    0|false|no|off)
+        use_patch_config=0
+        ;;
+    1|true|yes|on)
+        use_patch_config=1
+        ;;
+    auto)
+        if [ -n "$manifest_path" ]; then
+            mfile="$manifest_path"
+            mdir="$(dirname "$manifest_path")"
+        else
+            mfile="$PWD/Cargo.toml"
+            mdir="$PWD"
+        fi
+        lockfile=""
+        if [ -d "$mdir" ]; then
+            lockfile="$(find_lockfile "$(cd "$mdir" && pwd)" || true)"
+        fi
+
+        uses_libc=0
+        libc_vers=""
+        if [ -n "$lockfile" ]; then
+            libc_vers="$(lock_registry_libc_versions "$lockfile")"
+            [ -n "$libc_vers" ] && uses_libc=1
+        elif manifest_uses_libc "$mfile"; then
+            uses_libc=1
+        fi
+
+        if [ "$uses_libc" = 1 ]; then
+            is_ro=0
+            if [ -n "$lockfile" ] && [ ! -w "$lockfile" ]; then
+                is_ro=1
+            elif [ -d "$mdir" ] && [ ! -w "$mdir" ]; then
+                is_ro=1
+            fi
+
+            if [ "$is_locked" = 0 ] && [ "$is_ro" = 0 ]; then
+                use_patch_config=1
+            else
+                # Locked or read-only manifest: never pass [patch.crates-io]
+                # (it would try to rewrite Cargo.lock). Patch unpacked registry
+                # libc in $CARGO_HOME instead.
+                vers_to_patch="${libc_vers:-0.2.*}"
+                if ! patch_registry_libc_vers "$vers_to_patch" && [ "$is_offline" = 0 ] && [ "$is_build_cmd" = 1 ]; then
+                    if [ -n "$manifest_path" ]; then
+                        cargo fetch --locked --manifest-path "$manifest_path" \
+                            --target "$HERE/armv7-unknown-nto-qnx650.json" -Z json-target-spec >/dev/null
+                    else
+                        cargo fetch --locked \
+                            --target "$HERE/armv7-unknown-nto-qnx650.json" -Z json-target-spec >/dev/null
+                    fi
+                    patch_registry_libc_vers "$vers_to_patch" || true
+                fi
+            fi
+        fi
+        ;;
+    *)
+        echo "qnx-cargo: invalid QNX_CARGO_PATCH_LIBC='$patch_mode' (expected auto|0|1)" >&2
+        exit 2
+        ;;
+esac
+
+if [ "$is_build_cmd" = 1 ]; then
+    if [ "$want_release" = 1 ] && [ "$explicit_profile" = 0 ]; then
+        set -- --release "$@"
+    fi
+    if [ "$use_patch_config" = 1 ]; then
         exec cargo "$command" \
             --config "patch.crates-io.libc.path=\"$LIBC_PATH\"" \
             -Z build-std=std,panic_abort -Z build-std-features= -Z json-target-spec \
             --target "$HERE/armv7-unknown-nto-qnx650.json" "$@"
-        ;;
-    *)
+    else
+        exec cargo "$command" \
+            -Z build-std=std,panic_abort -Z build-std-features= -Z json-target-spec \
+            --target "$HERE/armv7-unknown-nto-qnx650.json" "$@"
+    fi
+else
+    if [ "$use_patch_config" = 1 ]; then
         exec cargo "$command" \
             --config "patch.crates-io.libc.path=\"$LIBC_PATH\"" "$@"
-        ;;
-esac
+    else
+        exec cargo "$command" "$@"
+    fi
+fi

@@ -205,7 +205,7 @@ EOF
         '
         out=$(QNX_IMAGE="$IMG" bash "$ROOT/tests/qemu-run.sh" "$WORK/rust-stdhello" "$IMAGE")
         echo "$out" | grep -q "std boot" || { echo "FAIL: Rust stdhello output: $out" >&2; exit 1; }
-        echo "ok: Rust stdhello (fresh CARGO_HOME + [patch.crates-io]) executed on QNX in QEMU"
+        echo "ok: Rust stdhello (fresh CARGO_HOME + direct rustlib libc path) executed on QNX in QEMU"
         out=$(QNX_IMAGE="$IMG" QNX_QEMU_SH=1 QNX_QEMU_RANDOM=1 bash "$ROOT/tests/qemu-run.sh" "$WORK/rust-stdtest" "$IMAGE")
         echo "ok: Rust stdtest (threads/TLS/Mutex/fs/Instant/Command) executed on QNX in QEMU"
     else
