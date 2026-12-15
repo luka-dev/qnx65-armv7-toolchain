@@ -119,6 +119,33 @@ int main(void){ _Atomic uint64_t x = 0; atomic_fetch_add(&x, 1); return (int)(x 
 EOF
 $P-gcc -std=c11 -O2 -Wall -Wextra -Werror -fstack-protector-strong c11at.c -o c11at
 echo "ok: STL -Werror (PR #1), <fenv.h>, C11 <stdatomic.h>, and -fstack-protector-strong work"
+
+# 11. NEON f32 codegen regression check (vcge/vcle/vcgt/vclt/vneg must emit
+#     single hardware NEON instructions even without -ffast-math, never
+#     scalarized vcmpe.f32 or vmov.i32+veor)
+cat > neonf32.c <<EOF
+#include <arm_neon.h>
+uint32x2_t f_ge(float32x2_t a, float32x2_t b)  { return vcge_f32(a, b); }
+uint32x4_t f_geq(float32x4_t a, float32x4_t b) { return vcgeq_f32(a, b); }
+uint32x2_t f_le(float32x2_t a, float32x2_t b)  { return vcle_f32(a, b); }
+uint32x4_t f_leq(float32x4_t a, float32x4_t b) { return vcleq_f32(a, b); }
+uint32x2_t f_gt(float32x2_t a, float32x2_t b)  { return vcgt_f32(a, b); }
+uint32x4_t f_gtq(float32x4_t a, float32x4_t b) { return vcgtq_f32(a, b); }
+uint32x2_t f_lt(float32x2_t a, float32x2_t b)  { return vclt_f32(a, b); }
+uint32x4_t f_ltq(float32x4_t a, float32x4_t b) { return vcltq_f32(a, b); }
+float32x2_t f_neg(float32x2_t a)               { return vneg_f32(a); }
+float32x4_t f_negq(float32x4_t a)              { return vnegq_f32(a); }
+EOF
+$P-gcc -O3 -mfpu=neon -mfloat-abi=softfp -std=c11 -Wall -Wextra -Werror -pedantic -S neonf32.c -o neonf32.s
+grep -qE "vcmpe\.f32|veor" neonf32.s && { echo "FAIL: NEON f32 intrinsics scalarized/pessimized without -ffast-math"; cat neonf32.s; exit 1; }
+for insn in "vcge\.f32" "vcgt\.f32" "vneg\.f32"; do
+    cnt=$(grep -c "$insn" neonf32.s || true)
+    [ "$cnt" -ge 2 ] || { echo "FAIL: expected >=2 $insn in neonf32.s, got $cnt"; cat neonf32.s; exit 1; }
+done
+$P-gcc -O0 -mfpu=neon -mfloat-abi=softfp -mthumb -c neonf32.c -o neonf32_o0.o
+$P-gcc -O3 -ffast-math -mfpu=neon -mfloat-abi=softfp -c neonf32.c -o neonf32_fm.o
+$P-g++ -O3 -mfpu=neon -mfloat-abi=softfp -std=c++17 -Wall -Wextra -Werror -pedantic -x c++ -c neonf32.c -o neonf32_cxx.o
+echo "ok: NEON f32 vcge/vcle/vcgt/vclt/vneg emit hardware vcge/vcgt/vneg.f32 without -ffast-math"
 '
 
 if [ "${1:-}" = --runtime ]; then
