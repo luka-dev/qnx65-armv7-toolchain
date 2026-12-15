@@ -1,0 +1,1012 @@
+--- a/src/cmd/dist/build.go
++++ b/src/cmd/dist/build.go
+@@ -104,6 +104,7 @@
+ 	"plan9",
+ 	"windows",
+ 	"aix",
++	"qnx",
+ }
+ 
+ // xinit handles initialization of the various global state, like goroot and goarch.
+@@ -1090,6 +1091,7 @@
+ 	"linux":     true,
+ 	"netbsd":    true,
+ 	"openbsd":   true,
++	"qnx":       true,
+ 	"solaris":   true,
+ }
+ 
+@@ -1827,6 +1829,7 @@
+ 	"plan9/386":       false,
+ 	"plan9/amd64":     false,
+ 	"plan9/arm":       false,
++	"qnx/arm":         false, // libc-call port WIP; start cgo-off to reach the runtime wall
+ 	"solaris/amd64":   true,
+ 	"windows/386":     true,
+ 	"windows/amd64":   true,
+--- a/src/cmd/go/internal/load/pkg.go
++++ b/src/cmd/go/internal/load/pkg.go
+@@ -2688,9 +2688,15 @@
+ 	// External linking mode forces an import of runtime/cgo.
+ 	if what := externalLinkingReason(s, p); what != "" && cfg.BuildContext.Compiler != "gccgo" {
+ 		if !cfg.BuildContext.CgoEnabled {
+-			return nil, fmt.Errorf("%s requires external (cgo) linking, but cgo is not enabled", what)
++			// QNX/arm uses a cgo-less external linker (the internal linker can't
++			// emit shared objects). buildmode=shared/-linkshared thus work without
++			// cgo; don't force runtime/cgo when cgo is disabled on qnx.
++			if !(cfg.Goos == "qnx") {
++				return nil, fmt.Errorf("%s requires external (cgo) linking, but cgo is not enabled", what)
++			}
++		} else {
++			deps = append(deps, "runtime/cgo")
+ 		}
+-		deps = append(deps, "runtime/cgo")
+ 	}
+ 	// On ARM with GOARM=5, it forces an import of math, for soft floating point.
+ 	if cfg.Goarch == "arm" {
+--- a/src/cmd/internal/objabi/head.go
++++ b/src/cmd/internal/objabi/head.go
+@@ -49,6 +49,7 @@
+ 	Hwasip1
+ 	Hwindows
+ 	Haix
++	Hqnx
+ )
+ 
+ func (h *HeadType) Set(s string) error {
+@@ -73,6 +74,8 @@
+ 		*h = Hplan9
+ 	case "illumos", "solaris":
+ 		*h = Hsolaris
++	case "qnx":
++		*h = Hqnx
+ 	case "wasip1":
+ 		*h = Hwasip1
+ 	case "windows":
+@@ -105,6 +108,8 @@
+ 		return "plan9"
+ 	case Hsolaris:
+ 		return "solaris"
++	case Hqnx:
++		return "qnx"
+ 	case Hwasip1:
+ 		return "wasip1"
+ 	case Hwindows:
+--- a/src/cmd/link/internal/arm/asm.go
++++ b/src/cmd/link/internal/arm/asm.go
+@@ -224,20 +224,71 @@
+ 		return true
+ 
+ 	case objabi.R_ADDR:
+-		if !ldr.SymType(s).IsDATA() {
++		// Taking the address of an external (dynimport) function from code
++		// (e.g. &libc_malloc for the QNX/solaris libc-call bridge): provide the
++		// address of the corresponding GOT slot, resolved via R_ARM_GLOB_DAT at
++		// load time. Mirrors the amd64 backend.
++		// Code asking for the address of an imported libc function (e.g.
++		// &libc_malloc for the QNX/solaris-style libc-call bridge, which then
++		// BLs through it). Hand it the PLT stub, which is *callable* — the GOT
++		// slot is data and would be branched into. Same as the solaris amd64 path.
++		if ldr.SymType(s).IsText() && target.IsElf() && targType == sym.SDYNIMPORT {
++			addpltsym(target, ldr, syms, targ)
++			su := ldr.MakeSymbolUpdater(s)
++			su.SetRelocSym(rIdx, syms.PLT)
++			su.SetRelocAdd(rIdx, r.Add()+int64(ldr.SymPlt(targ)))
++			return true
++		}
++
++		// Reference to an imported symbol from data: resolve it through a
++		// GLOB_DAT dynamic reloc naming that symbol.
++		if targType == sym.SDYNIMPORT {
++			if !ldr.SymType(s).IsDATA() {
++				break
++			}
++			if target.IsElf() {
++				ld.Adddynsym(ldr, target, syms, targ)
++				rel := ldr.MakeSymbolUpdater(syms.Rel)
++				rel.AddAddrPlus(target.Arch, s, int64(r.Off()))
++				rel.AddUint32(target.Arch, elf.R_INFO32(uint32(ldr.SymDynid(targ)), uint32(elf.R_ARM_GLOB_DAT))) // we need a nil + A dynamic reloc
++				su := ldr.MakeSymbolUpdater(s)
++				su.SetRelocType(rIdx, objabi.R_CONST) // write r->add during relocsym
++				su.SetRelocSym(rIdx, 0)
++				return true
++			}
+ 			break
+ 		}
+-		if target.IsElf() {
+-			ld.Adddynsym(ldr, target, syms, targ)
++
++		// Internal PIE: every absolute pointer to an internal symbol needs a
++		// load-time fixup, since the image is mapped at an arbitrary base.
++		// Mirrors the amd64 backend, but ARM/ELF32 uses REL (no r_addend
++		// field), so the addend must live in the relocated word itself — we
++		// achieve that by NOT marking the reloc done, which leaves the static
++		// relocation to write (targ + r.Add) there for the loader to bias.
++		if target.IsPIE() && target.IsInternal() && target.IsElf() {
++			// Skip the synthetic sections that build the dynamic-reloc data
++			// itself, or we'd recurse generating relocs for our own relocs.
++			switch ldr.SymName(s) {
++			case ".dynsym", ".rel", ".rel.plt", ".got", ".got.plt", ".dynamic":
++				return false
++			}
++			if t := ldr.SymType(s); !t.IsDATA() && !t.IsRODATA() {
++				break
++			}
++			if r.Siz() != 4 {
++				ldr.Errorf(s, "R_ADDR of size %d in internal PIE", r.Siz())
++				return false
++			}
+ 			rel := ldr.MakeSymbolUpdater(syms.Rel)
+-			rel.AddAddrPlus(target.Arch, s, int64(r.Off()))
+-			rel.AddUint32(target.Arch, elf.R_INFO32(uint32(ldr.SymDynid(targ)), uint32(elf.R_ARM_GLOB_DAT))) // we need a nil + A dynamic reloc
+-			su := ldr.MakeSymbolUpdater(s)
+-			su.SetRelocType(rIdx, objabi.R_CONST) // write r->add during relocsym
+-			su.SetRelocSym(rIdx, 0)
++			rel.AddAddrPlus(target.Arch, s, int64(r.Off()))                        // r_offset (resolved in reloc phase)
++			rel.AddUint32(target.Arch, elf.R_INFO32(0, uint32(elf.R_ARM_RELATIVE))) // r_info; addend is in the word
+ 			return true
+ 		}
+ 
++		if !ldr.SymType(s).IsDATA() {
++			break
++		}
++
+ 	case objabi.R_GOTPCREL:
+ 		if target.IsExternal() {
+ 			// External linker will do this relocation.
+@@ -322,7 +373,16 @@
+ 		plt.AddPCRelPlus(ctxt.Arch, got.Sym(), 4)
+ 
+ 		// the first .plt entry requires 3 .plt.got entries
+-		got.AddUint32(ctxt.Arch, 0)
++		if ctxt.HeadType == objabi.Hqnx {
++			// GOT[0] must hold &_DYNAMIC: QNX 6.5 ldqnx reads GOT[0] to locate
++			// the main executable's dynamic section (glibc instead scans the
++			// program headers, so upstream leaves GOT[0]=0). Without it,
++			// ldqnx's dynamic_decode dereferences a null obj->dyn and crashes
++			// during load, before the entry point runs.
++			got.AddAddrPlus(ctxt.Arch, dynamic, 0)
++		} else {
++			got.AddUint32(ctxt.Arch, 0)
++		}
+ 
+ 		got.AddUint32(ctxt.Arch, 0)
+ 		got.AddUint32(ctxt.Arch, 0)
+--- a/src/cmd/link/internal/arm/obj.go
++++ b/src/cmd/link/internal/arm/obj.go
+@@ -67,6 +67,7 @@
+ 			Netbsddynld:    "/libexec/ld.elf_so",
+ 			Dragonflydynld: "XXX",
+ 			Solarisdynld:   "XXX",
++			Qnxdynld:       "/usr/lib/ldqnx.so.2",
+ 
+ 			Reloc1:    elfreloc1,
+ 			RelocSize: 8,
+@@ -105,5 +106,22 @@
+ 		if *ld.FlagTextAddr == -1 {
+ 			*ld.FlagTextAddr = ld.Rnd(0x10000, *ld.FlagRound) + int64(ld.HEADR)
+ 		}
++
++	case objabi.Hqnx:
++		// QNX 6.5 procnto reserves the low address range and will not honor a
++		// text base of 0x10000 (it relocates the non-PIE EXEC elsewhere, breaking
++		// all absolute references). QNX's own crt links executables at 0x100000
++		// with 4KB (0x1000) segment alignment; match both so ldqnx loads the
++		// internal-linked static binary the same way it loads a qcc-built exe
++		// (a 0x10000 segment alignment makes ldqnx mishandle the load).
++		*ld.FlagD = false
++		ld.Elfinit(ctxt)
++		ld.HEADR = ld.ELFRESERVE
++		if *ld.FlagRound == -1 {
++			*ld.FlagRound = 0x1000
++		}
++		if *ld.FlagTextAddr == -1 {
++			*ld.FlagTextAddr = ld.Rnd(0x100000, *ld.FlagRound) + int64(ld.HEADR)
++		}
+ 	}
+ }
+--- a/src/cmd/link/internal/ld/asmb.go
++++ b/src/cmd/link/internal/ld/asmb.go
+@@ -111,6 +111,7 @@
+ 		objabi.Hlinux,
+ 		objabi.Hnetbsd,
+ 		objabi.Hopenbsd,
++		objabi.Hqnx,
+ 		objabi.Hsolaris:
+ 		asmbElf(ctxt)
+ 	}
+--- a/src/cmd/link/internal/ld/data.go
++++ b/src/cmd/link/internal/ld/data.go
+@@ -251,8 +251,10 @@
+ 		}
+ 
+ 		// We need to be able to reference dynimport symbols when linking against
+-		// shared libraries, and AIX, Darwin, OpenBSD and Solaris always need it.
+-		if !target.IsAIX() && !target.IsDarwin() && !target.IsSolaris() && !target.IsOpenbsd() && rs != 0 && rst == sym.SDYNIMPORT && !target.IsDynlinkingGo() && !ldr.AttrSubSymbol(rs) {
++		// shared libraries, and AIX, Darwin, OpenBSD, Solaris and QNX always
++		// need it (the libc-call platforms: their runtime takes the address of
++		// imported libc functions).
++		if !target.IsAIX() && !target.IsDarwin() && !target.IsSolaris() && !target.IsOpenbsd() && !target.IsQNX() && rs != 0 && rst == sym.SDYNIMPORT && !target.IsDynlinkingGo() && !ldr.AttrSubSymbol(rs) {
+ 			if !(target.IsPPC64() && target.IsExternal() && ldr.SymName(rs) == ".TOC.") {
+ 				st.err.Errorf(s, "unhandled relocation for %s (type %d (%s) rtype %d (%s))", ldr.SymName(rs), rst, rst, rt, sym.RelocName(target.Arch, rt))
+ 			}
+@@ -2117,7 +2119,10 @@
+ 	 * segtext.
+ 	 */
+ 	var segro *sym.Segment
+-	if ctxt.IsELF && ctxt.LinkMode == LinkInternal {
++	if ctxt.IsELF && ctxt.LinkMode == LinkInternal && ctxt.HeadType != objabi.Hqnx {
++		// QNX 6.5 procnto expects the classic two-PT_LOAD view (text+data). A
++		// separate read-only PT_LOAD for rodata makes it reject the exec (EINVAL),
++		// so fold rodata into the text segment for qnx.
+ 		segro = &Segrodata
+ 	} else if ctxt.HeadType == objabi.Hwindows {
+ 		segro = &Segrodata
+--- a/src/cmd/link/internal/ld/deadcode.go
++++ b/src/cmd/link/internal/ld/deadcode.go
+@@ -82,6 +82,11 @@
+ 	// runtime.unreachableMethod is a function that will throw if called.
+ 	// We redirect unreachable methods to it.
+ 	names = append(names, "runtime.unreachableMethod")
++	if d.ctxt.HeadType == objabi.Hqnx {
++		// DT_INIT target and the DT_INIT_ARRAY/DT_FINI_ARRAY backing array —
++		// referenced only from the dynamic section, so keep them alive.
++		names = append(names, "runtime.qnxInit", "runtime.qnxInitArray")
++	}
+ 	if d.ctxt.BuildMode == BuildModePlugin {
+ 		names = append(names, objabi.PathToPrefix(*flagPluginPath)+"..inittask", objabi.PathToPrefix(*flagPluginPath)+".main", "go:plugin.tabs")
+ 
+--- a/src/cmd/link/internal/ld/elf.go
++++ b/src/cmd/link/internal/ld/elf.go
+@@ -152,6 +152,7 @@
+ 	Openbsddynld   string
+ 	Dragonflydynld string
+ 	Solarisdynld   string
++	Qnxdynld       string
+ 
+ 	Reloc1    func(*Link, *OutBuf, *loader.Loader, loader.Sym, loader.ExtReloc, int, int64) bool
+ 	RelocSize uint32 // size of an ELF relocation record, must match Reloc1.
+@@ -205,8 +206,9 @@
+ 	// 32-bit architectures
+ 	case sys.ARM, sys.MIPS:
+ 		if ctxt.Arch.Family == sys.ARM {
+-			// we use EABI on linux/arm, freebsd/arm, netbsd/arm.
+-			if ctxt.HeadType == objabi.Hlinux || ctxt.HeadType == objabi.Hfreebsd || ctxt.HeadType == objabi.Hnetbsd {
++			// we use EABI on linux/arm, freebsd/arm, netbsd/arm, qnx/arm.
++			// QNX's ldqnx rejects ARM executables with e_flags==0 (EINVAL at exec).
++			if ctxt.HeadType == objabi.Hlinux || ctxt.HeadType == objabi.Hfreebsd || ctxt.HeadType == objabi.Hnetbsd || ctxt.HeadType == objabi.Hqnx {
+ 				// We set a value here that makes no indication of which
+ 				// float ABI the object uses, because this is information
+ 				// used by the dynamic linker to compare executables and
+@@ -1585,6 +1587,35 @@
+ 		// size of .rel(a).plt section.
+ 
+ 		Elfwritedynent(ctxt.Arch, dynamic, elf.DT_DEBUG, 0)
++
++		if ctxt.HeadType == objabi.Hqnx {
++			// QNX 6.5 ldqnx calls DT_INIT unconditionally; without it, it
++			// branches to a 0xffffffff sentinel and crashes. Point it at a
++			// no-op init (runtime.qnxInit).
++			init := ldr.Lookup("runtime.qnxInit", 0)
++			if init == 0 {
++				init = ldr.Lookup("runtime.qnxInit", abiInternalVer)
++			}
++			if init != 0 {
++				// QNX 6.5 ldqnx walks the full init/fini lifecycle set. Any
++				// missing tag leaves a 0xffffffff sentinel it later branches to
++				// (crash at ip=0xfffffffe). Emit the whole set: DT_INIT/DT_FINI
++				// point at a no-op function; the *_ARRAY tags must point at an
++				// array of function POINTERS (runtime.qnxInitArray = {&qnxInit}),
++				// NOT at code — ldqnx dereferences array element [0] as it decodes
++				// the dynamic section, so a code address there crashes the loader.
++				initArray := ldr.Lookup("runtime.qnxInitArray", 0)
++				if initArray == 0 {
++					initArray = ldr.Lookup("runtime.qnxInitArray", abiInternalVer)
++				}
++				elfWriteDynEntSym(ctxt, dynamic, elf.DT_INIT, init)
++				elfWriteDynEntSym(ctxt, dynamic, elf.DT_FINI, init)
++				elfWriteDynEntSym(ctxt, dynamic, elf.DT_INIT_ARRAY, initArray)
++				Elfwritedynent(ctxt.Arch, dynamic, elf.DT_INIT_ARRAYSZ, 4)
++				elfWriteDynEntSym(ctxt, dynamic, elf.DT_FINI_ARRAY, initArray)
++				Elfwritedynent(ctxt.Arch, dynamic, elf.DT_FINI_ARRAYSZ, 4)
++			}
++		}
+ 	}
+ 
+ 	if ctxt.IsShared() {
+@@ -1858,6 +1889,9 @@
+ 
+ 			case objabi.Hsolaris:
+ 				interpreter = thearch.ELF.Solarisdynld
++
++			case objabi.Hqnx:
++				interpreter = thearch.ELF.Qnxdynld
+ 			}
+ 		}
+ 
+@@ -1891,16 +1925,26 @@
+ 		phsh(pnotei, sh)
+ 	}
+ 
++	// QNX 6.5 ldqnx's phdr_walk cannot cope with a PT_NOTE program header that
++	// precedes the PT_LOAD segments: it fails to record the main executable's
++	// dynamic-section pointer (obj->dyn stays null) and then crashes in
++	// dynamic_decode during load, before the entry point runs. Emit the note
++	// sections (they still land inside the first LOAD segment) but do not
++	// advertise them with a PT_NOTE segment on qnx.
+ 	if len(buildinfo) > 0 {
+ 		sh := elfshname(".note.gnu.build-id")
+ 		resoff -= int64(elfbuildinfo(sh, uint64(startva), uint64(resoff)))
+-		phsh(getpnote(), sh)
++		if ctxt.HeadType != objabi.Hqnx {
++			phsh(getpnote(), sh)
++		}
+ 	}
+ 
+ 	if *flagBuildid != "" {
+ 		sh := elfshname(".note.go.buildid")
+ 		resoff -= int64(elfgobuildid(sh, uint64(startva), uint64(resoff)))
+-		phsh(getpnote(), sh)
++		if ctxt.HeadType != objabi.Hqnx {
++			phsh(getpnote(), sh)
++		}
+ 	}
+ 
+ 	// Additions to the reserved area must be above this line.
+@@ -2074,7 +2118,11 @@
+ 				tlssize = sect.Length
+ 			}
+ 		}
+-		if tlssize != 0 {
++		// QNX 6.5 procnto rejects executables carrying a PT_TLS segment (EINVAL at
++		// exec) — QNX uses its own TLS model, not ELF PT_TLS. Go/arm keeps g in R10
++		// and only needs the CP15 TLS slot for g-recovery in signal/cgo paths, so
++		// omitting the PT_TLS header lets the loader accept the binary.
++		if tlssize != 0 && ctxt.HeadType != objabi.Hqnx {
+ 			ph := newElfPhdr()
+ 			ph.Type = elf.PT_TLS
+ 			ph.Flags = elf.PF_R
+@@ -2088,6 +2136,14 @@
+ 		ph.Type = elf.PT_GNU_STACK
+ 		ph.Flags = elf.PF_W + elf.PF_R
+ 		ph.Align = uint64(ctxt.Arch.RegSize)
++	} else if ctxt.HeadType == objabi.Hqnx {
++		// QNX 6.5 ldqnx expects PT_GNU_STACK (a qcc-built exe always has one,
++		// flags RWE); its absence makes the loader fault while walking the
++		// program headers. Match the qcc/ntoarmv7-ld output.
++		ph := newElfPhdr()
++		ph.Type = elf.PT_GNU_STACK
++		ph.Flags = elf.PF_W + elf.PF_R + elf.PF_X
++		ph.Align = uint64(ctxt.Arch.RegSize)
+ 	} else if ctxt.HeadType == objabi.Hopenbsd {
+ 		ph := newElfPhdr()
+ 		ph.Type = elf.PT_OPENBSD_NOBTCFI
+@@ -2379,6 +2435,11 @@
+ 			t = elf.ST_INFO(elf.STB_GLOBAL, elf.STT_FUNC)
+ 		} else if target.Arch.Family == sys.ARM && cgoeDynamic && st.IsText() {
+ 			t = elf.ST_INFO(elf.STB_GLOBAL, elf.STT_FUNC)
++		} else if target.HeadType == objabi.Hqnx && st == sym.SDYNIMPORT {
++			// QNX 6.5 ldqnx binds JUMP_SLOT relocs by function; our libc imports
++			// are Go vars (SDYNIMPORT) and would otherwise be STT_OBJECT, which
++			// the old loader mis-resolves. Mark them STT_FUNC.
++			t = elf.ST_INFO(elf.STB_GLOBAL, elf.STT_FUNC)
+ 		} else {
+ 			t = elf.ST_INFO(elf.STB_GLOBAL, elf.STT_OBJECT)
+ 		}
+@@ -2391,5 +2452,16 @@
+ 		} else {
+ 			d.AddUint16(target.Arch, 1)
+ 		}
++
++		// Emit DT_NEEDED for the imported symbol's shared library.
++		// The 64-bit branch above does this; 32-bit libc-call targets
++		// (QNX/armv7 is the first) need it here too, else the loader
++		// never loads e.g. libc.so.3.
++		dil := ldr.SymDynimplib(s)
++		if !cgoeDynamic && dil != "" && !seenlib[dil] {
++			du := ldr.MakeSymbolUpdater(syms.Dynamic)
++			Elfwritedynent(target.Arch, du, elf.DT_NEEDED, uint64(dstru.Addstring(dil)))
++			seenlib[dil] = true
++		}
+ 	}
+ }
+--- a/src/cmd/link/internal/ld/sym.go
++++ b/src/cmd/link/internal/ld/sym.go
+@@ -83,6 +83,7 @@
+ 		objabi.Hnetbsd,
+ 		objabi.Hopenbsd,
+ 		objabi.Hdragonfly,
++		objabi.Hqnx,
+ 		objabi.Hsolaris:
+ 		/*
+ 		 * ELF uses TLS offset negative from FS.
+--- a/src/cmd/link/internal/ld/target.go
++++ b/src/cmd/link/internal/ld/target.go
+@@ -166,6 +166,11 @@
+ 	return t.HeadType == objabi.Hsolaris
+ }
+ 
++func (t *Target) IsQNX() bool {
++	t.mustSetHeadType()
++	return t.HeadType == objabi.Hqnx
++}
++
+ func (t *Target) IsNetbsd() bool {
+ 	t.mustSetHeadType()
+ 	return t.HeadType == objabi.Hnetbsd
+@@ -198,7 +203,7 @@
+ func (t *Target) UsesLibc() bool {
+ 	t.mustSetHeadType()
+ 	switch t.HeadType {
+-	case objabi.Haix, objabi.Hdarwin, objabi.Hopenbsd, objabi.Hsolaris, objabi.Hwindows:
++	case objabi.Haix, objabi.Hdarwin, objabi.Hopenbsd, objabi.Hqnx, objabi.Hsolaris, objabi.Hwindows:
+ 		// platforms where we use libc for syscalls.
+ 		return true
+ 	}
+--- a/src/cmd/link/internal/loader/loader.go
++++ b/src/cmd/link/internal/loader/loader.go
+@@ -2327,6 +2327,13 @@
+ 		hashedSize += r.nhasheddef / 2
+ 		hashed64Size += r.nhashed64def / 2
+ 	}
++	// symSize is only a capacity hint; a shared library built from packages that
++	// are (nearly) empty on this target — e.g. golang.org/x/sys/cpu on qnx/arm,
++	// where all cpu-detection is build-tagged out — yields symSize 0, and
++	// make([]objSym, 1, 0) would panic (len 1 > cap 0). Floor the capacity at 1.
++	if symSize < 1 {
++		symSize = 1
++	}
+ 	// Index 0 is invalid for symbols.
+ 	l.objSyms = make([]objSym, 1, symSize)
+ 
+--- a/src/crypto/internal/fips140/drbg/entropy_fips140.go
++++ b/src/crypto/internal/fips140/drbg/entropy_fips140.go
+@@ -9,7 +9,7 @@
+ // that does not support FIPS 140-3 mode, but as the BSS variable doesn't cost
+ // much, don't bother.)
+ //
+-//go:build !wasm
++//go:build !wasm && !qnx
+ 
+ package drbg
+ 
+--- a/src/crypto/x509/root_unix.go
++++ b/src/crypto/x509/root_unix.go
+@@ -2,7 +2,7 @@
+ // Use of this source code is governed by a BSD-style
+ // license that can be found in the LICENSE file.
+ 
+-//go:build aix || dragonfly || freebsd || (js && wasm) || linux || netbsd || openbsd || solaris || wasip1
++//go:build aix || dragonfly || freebsd || (js && wasm) || linux || netbsd || openbsd || solaris || wasip1 || qnx
+ 
+ package x509
+ 
+--- a/src/internal/platform/supported.go
++++ b/src/internal/platform/supported.go
+@@ -203,6 +203,7 @@
+ 			"ios/amd64", "ios/arm64",
+ 			"aix/ppc64",
+ 			"openbsd/arm64",
++			"qnx/arm",
+ 			"windows/386", "windows/amd64", "windows/arm64":
+ 			return true
+ 		}
+@@ -210,7 +211,8 @@
+ 
+ 	case "shared":
+ 		switch platform {
+-		case "linux/386", "linux/amd64", "linux/arm", "linux/arm64", "linux/ppc64", "linux/ppc64le", "linux/s390x":
++		case "linux/386", "linux/amd64", "linux/arm", "linux/arm64", "linux/ppc64", "linux/ppc64le", "linux/s390x",
++			"qnx/arm":
+ 			return true
+ 		}
+ 		return false
+@@ -220,7 +222,8 @@
+ 		case "linux/amd64", "linux/arm", "linux/arm64", "linux/386", "linux/loong64", "linux/riscv64", "linux/s390x", "linux/ppc64", "linux/ppc64le",
+ 			"android/amd64", "android/386",
+ 			"darwin/amd64", "darwin/arm64",
+-			"freebsd/amd64":
++			"freebsd/amd64",
++			"qnx/arm":
+ 			return true
+ 		}
+ 		return false
+@@ -235,6 +238,7 @@
+ 	case "android/arm64",
+ 		"darwin/amd64", "darwin/arm64",
+ 		"linux/amd64", "linux/arm64", "linux/loong64", "linux/ppc64", "linux/ppc64le", "linux/s390x",
++		"qnx/arm",
+ 		"windows/386", "windows/amd64", "windows/arm64":
+ 		return true
+ 	}
+--- a/src/internal/platform/zosarch.go
++++ b/src/internal/platform/zosarch.go
+@@ -52,6 +52,7 @@
+ 	{"plan9", "386"},
+ 	{"plan9", "amd64"},
+ 	{"plan9", "arm"},
++	{"qnx", "arm"},
+ 	{"solaris", "amd64"},
+ 	{"wasip1", "wasm"},
+ 	{"windows", "386"},
+@@ -104,6 +105,7 @@
+ 	{"plan9", "386"}:       {},
+ 	{"plan9", "amd64"}:     {},
+ 	{"plan9", "arm"}:       {},
++	{"qnx", "arm"}:         {},
+ 	{"solaris", "amd64"}:   {CgoSupported: true},
+ 	{"wasip1", "wasm"}:     {},
+ 	{"windows", "386"}:     {CgoSupported: true, FirstClass: true},
+--- a/src/internal/poll/fd_fsync_posix.go
++++ b/src/internal/poll/fd_fsync_posix.go
+@@ -2,7 +2,7 @@
+ // Use of this source code is governed by a BSD-style
+ // license that can be found in the LICENSE file.
+ 
+-//go:build aix || dragonfly || freebsd || (js && wasm) || linux || netbsd || openbsd || solaris || wasip1
++//go:build aix || dragonfly || freebsd || (js && wasm) || linux || netbsd || openbsd || solaris || wasip1 || qnx
+ 
+ package poll
+ 
+--- a/src/internal/poll/fd_writev_libc.go
++++ b/src/internal/poll/fd_writev_libc.go
+@@ -2,7 +2,7 @@
+ // Use of this source code is governed by a BSD-style
+ // license that can be found in the LICENSE file.
+ 
+-//go:build aix || darwin || openbsd || solaris
++//go:build aix || darwin || openbsd || solaris || qnx
+ 
+ package poll
+ 
+--- a/src/internal/poll/iovec_unix.go
++++ b/src/internal/poll/iovec_unix.go
+@@ -2,7 +2,7 @@
+ // Use of this source code is governed by a BSD-style
+ // license that can be found in the LICENSE file.
+ 
+-//go:build aix || darwin || dragonfly || freebsd || linux || netbsd || openbsd
++//go:build aix || darwin || dragonfly || freebsd || linux || netbsd || openbsd || qnx
+ 
+ package poll
+ 
+--- a/src/internal/poll/sys_cloexec.go
++++ b/src/internal/poll/sys_cloexec.go
+@@ -5,7 +5,7 @@
+ // This file implements accept for platforms that do not provide a fast path for
+ // setting SetNonblock and CloseOnExec.
+ 
+-//go:build aix || darwin || (js && wasm) || wasip1
++//go:build aix || darwin || (js && wasm) || wasip1 || qnx
+ 
+ package poll
+ 
+--- a/src/internal/syslist/syslist.go
++++ b/src/internal/syslist/syslist.go
+@@ -29,6 +29,7 @@
+ 	"netbsd":    true,
+ 	"openbsd":   true,
+ 	"plan9":     true,
++	"qnx":       true,
+ 	"solaris":   true,
+ 	"wasip1":    true,
+ 	"windows":   true,
+@@ -50,6 +51,7 @@
+ 	"linux":     true,
+ 	"netbsd":    true,
+ 	"openbsd":   true,
++	"qnx":       true,
+ 	"solaris":   true,
+ }
+ 
+--- a/src/net/sockoptip4_bsdvar.go
++++ b/src/net/sockoptip4_bsdvar.go
+@@ -2,7 +2,7 @@
+ // Use of this source code is governed by a BSD-style
+ // license that can be found in the LICENSE file.
+ 
+-//go:build aix || darwin || dragonfly || freebsd || netbsd || openbsd || solaris
++//go:build aix || darwin || dragonfly || freebsd || netbsd || openbsd || solaris || qnx
+ 
+ package net
+ 
+--- a/src/net/sock_stub.go
++++ b/src/net/sock_stub.go
+@@ -2,7 +2,7 @@
+ // Use of this source code is governed by a BSD-style
+ // license that can be found in the LICENSE file.
+ 
+-//go:build aix || js || solaris || wasip1
++//go:build aix || js || solaris || wasip1 || qnx
+ 
+ package net
+ 
+--- a/src/net/sys_cloexec.go
++++ b/src/net/sys_cloexec.go
+@@ -5,7 +5,7 @@
+ // This file implements sysSocket for platforms that do not provide a fast path
+ // for setting SetNonblock and CloseOnExec.
+ 
+-//go:build aix || darwin
++//go:build aix || darwin || qnx
+ 
+ package net
+ 
+--- a/src/net/unixsock_readmsg_cloexec.go
++++ b/src/net/unixsock_readmsg_cloexec.go
+@@ -2,7 +2,7 @@
+ // Use of this source code is governed by a BSD-style
+ // license that can be found in the LICENSE file.
+ 
+-//go:build aix || darwin || freebsd || solaris
++//go:build aix || darwin || freebsd || solaris || qnx
+ 
+ package net
+ 
+--- a/src/os/dir_unix.go
++++ b/src/os/dir_unix.go
+@@ -2,7 +2,7 @@
+ // Use of this source code is governed by a BSD-style
+ // license that can be found in the LICENSE file.
+ 
+-//go:build aix || dragonfly || freebsd || (js && wasm) || wasip1 || linux || netbsd || openbsd || solaris
++//go:build aix || dragonfly || freebsd || (js && wasm) || wasip1 || linux || netbsd || openbsd || solaris || qnx
+ 
+ package os
+ 
+--- a/src/os/eloop_other.go
++++ b/src/os/eloop_other.go
+@@ -2,7 +2,7 @@
+ // Use of this source code is governed by a BSD-style
+ // license that can be found in the LICENSE file.
+ 
+-//go:build aix || darwin || dragonfly || freebsd || linux || openbsd || solaris || wasip1
++//go:build aix || darwin || dragonfly || freebsd || linux || openbsd || solaris || wasip1 || qnx
+ 
+ package os
+ 
+--- a/src/os/executable_path.go
++++ b/src/os/executable_path.go
+@@ -2,7 +2,7 @@
+ // Use of this source code is governed by a BSD-style
+ // license that can be found in the LICENSE file.
+ 
+-//go:build aix || openbsd
++//go:build aix || openbsd || qnx
+ 
+ package os
+ 
+--- a/src/os/pipe_unix.go
++++ b/src/os/pipe_unix.go
+@@ -2,7 +2,7 @@
+ // Use of this source code is governed by a BSD-style
+ // license that can be found in the LICENSE file.
+ 
+-//go:build aix || darwin
++//go:build aix || darwin || qnx
+ 
+ package os
+ 
+--- a/src/os/statat_other.go
++++ b/src/os/statat_other.go
+@@ -2,7 +2,7 @@
+ // Use of this source code is governed by a BSD-style
+ // license that can be found in the LICENSE file.
+ 
+-//go:build (js && wasm) || plan9
++//go:build (js && wasm) || plan9 || qnx
+ 
+ package os
+ 
+--- a/src/os/wait_unimp.go
++++ b/src/os/wait_unimp.go
+@@ -5,7 +5,7 @@
+ // aix, darwin, js/wasm, openbsd, solaris and wasip1/wasm don't implement
+ // waitid/wait6.
+ 
+-//go:build aix || darwin || (js && wasm) || openbsd || solaris || wasip1
++//go:build aix || darwin || (js && wasm) || openbsd || solaris || wasip1 || qnx
+ 
+ package os
+ 
+--- a/src/runtime/asm_arm.s
++++ b/src/runtime/asm_arm.s
+@@ -130,6 +130,10 @@
+ 	// Save g to TLS so that it is available from signal trampoline.
+ 	BL	runtime·save_g(SB)
+ #endif
++#ifdef GOOS_qnx
++	// Save g to TLS so that it is available from signal trampoline.
++	BL	runtime·save_g(SB)
++#endif
+ 
+ 	BL	runtime·_initcgo(SB)	// will clobber R0-R3
+ 
+@@ -646,10 +650,14 @@
+ #ifdef GOOS_openbsd
+ 	BL	runtime·load_g(SB)
+ #else
++#ifdef GOOS_qnx
++	BL	runtime·load_g(SB)
++#else
+ 	MOVB	runtime·iscgo(SB), R0
+ 	CMP	$0, R0
+ 	BL.NE	runtime·load_g(SB)
+ #endif
++#endif
+ 
+ 	// If g is nil, Go did not create the current thread,
+ 	// or if this thread never called into Go on pthread platforms.
+@@ -774,9 +782,18 @@
+ 	MOVW	R0, g
+ 
+ 	// Save g to thread-local storage.
++	//
++	// QNX uses the libc-call model, so asmcgocall switches g to g0 on every
++	// libc/syscall even with cgo disabled; the TLS copy of g must therefore
++	// always track the g register, or a signal arriving during a libc call
++	// (e.g. SIGCHLD from a child exiting under os/exec) makes sigtramp's
++	// load_g recover a stale g and crash ("bad g in signal handler").
+ #ifdef GOOS_openbsd
+ 	B	runtime·save_g(SB)
+ #else
++#ifdef GOOS_qnx
++	B	runtime·save_g(SB)
++#else
+ 	MOVB	runtime·iscgo(SB), R0
+ 	CMP	$0, R0
+ 	B.EQ	2(PC)
+@@ -785,6 +802,7 @@
+ 	MOVW	g, R0
+ 	RET
+ #endif
++#endif
+ 
+ TEXT runtime·emptyfunc(SB),0,$0-0
+ 	RET
+--- a/src/runtime/cgo/cgo.go
++++ b/src/runtime/cgo/cgo.go
+@@ -19,6 +19,7 @@
+ #cgo netbsd LDFLAGS: -lpthread
+ #cgo openbsd LDFLAGS: -lpthread
+ #cgo aix LDFLAGS: -Wl,-berok
++#cgo qnx LDFLAGS: -lsocket
+ 
+ // Use -fno-stack-protector to avoid problems locating the
+ // proper support functions. See issues #52919, #54313, #58385.
+--- a/src/runtime/lock_sema.go
++++ b/src/runtime/lock_sema.go
+@@ -2,7 +2,7 @@
+ // Use of this source code is governed by a BSD-style
+ // license that can be found in the LICENSE file.
+ 
+-//go:build aix || darwin || netbsd || openbsd || plan9 || solaris || windows
++//go:build aix || darwin || netbsd || openbsd || plan9 || qnx || solaris || windows
+ 
+ package runtime
+ 
+--- a/src/runtime/mem_bsd.go
++++ b/src/runtime/mem_bsd.go
+@@ -2,7 +2,7 @@
+ // Use of this source code is governed by a BSD-style
+ // license that can be found in the LICENSE file.
+ 
+-//go:build dragonfly || freebsd || netbsd || openbsd || solaris
++//go:build dragonfly || freebsd || netbsd || openbsd || qnx || solaris
+ 
+ package runtime
+ 
+@@ -57,6 +57,14 @@
+ // Indicates not to reserve swap space for the mapping.
+ const _sunosMAP_NORESERVE = 0x40
+ 
++// QNX backs anonymous mappings with real memory as soon as they are made, even
++// PROT_NONE ones, so a reservation is not free the way it is elsewhere. On the MHI2Q
++// head unit that turned mallocinit's 512 MB 32-bit heap reservation into 516 MB of
++// committed memory out of 2 GB -- measured by killing the daemon and watching free
++// memory jump by 533 MB. MAP_LAZY (<sys/mman.h>, 0x80) defers allocation to first
++// touch, which is what a reservation is supposed to mean.
++const _qnxMAP_LAZY = 0x80
++
+ func sysReserveOS(v unsafe.Pointer, n uintptr, _ string) unsafe.Pointer {
+ 	flags := int32(_MAP_ANON | _MAP_PRIVATE)
+ 	if GOOS == "solaris" || GOOS == "illumos" {
+@@ -65,6 +73,9 @@
+ 		// wherein large mappings can cause fork to fail.
+ 		flags |= _sunosMAP_NORESERVE
+ 	}
++	if GOOS == "qnx" {
++		flags |= _qnxMAP_LAZY
++	}
+ 	p, err := mmap(v, n, _PROT_NONE, flags, -1, 0)
+ 	if err != 0 {
+ 		return nil
+--- a/src/runtime/mmap.go
++++ b/src/runtime/mmap.go
+@@ -2,7 +2,7 @@
+ // Use of this source code is governed by a BSD-style
+ // license that can be found in the LICENSE file.
+ 
+-//go:build !aix && !darwin && !js && !((linux && (amd64 || arm64 || loong64)) || (freebsd && amd64)) && !openbsd && !plan9 && !solaris && !windows
++//go:build !aix && !darwin && !js && !((linux && (amd64 || arm64 || loong64)) || (freebsd && amd64)) && !openbsd && !plan9 && !solaris && !qnx && !windows
+ 
+ package runtime
+ 
+--- a/src/runtime/nbpipe_pipe.go
++++ b/src/runtime/nbpipe_pipe.go
+@@ -2,7 +2,7 @@
+ // Use of this source code is governed by a BSD-style
+ // license that can be found in the LICENSE file.
+ 
+-//go:build aix || darwin
++//go:build aix || darwin || qnx
+ 
+ package runtime
+ 
+--- a/src/runtime/netpoll.go
++++ b/src/runtime/netpoll.go
+@@ -344,8 +344,8 @@
+ 	if errcode != pollNoError {
+ 		return errcode
+ 	}
+-	// As for now only Solaris, illumos, AIX and wasip1 use level-triggered IO.
+-	if GOOS == "solaris" || GOOS == "illumos" || GOOS == "aix" || GOOS == "wasip1" {
++	// As for now only Solaris, illumos, AIX, QNX and wasip1 use level-triggered IO.
++	if GOOS == "solaris" || GOOS == "illumos" || GOOS == "aix" || GOOS == "qnx" || GOOS == "wasip1" {
+ 		netpollarm(pd, mode)
+ 	}
+ 	for !netpollblock(pd, int32(mode), false) {
+--- a/src/runtime/signal_arm.go
++++ b/src/runtime/signal_arm.go
+@@ -2,7 +2,7 @@
+ // Use of this source code is governed by a BSD-style
+ // license that can be found in the LICENSE file.
+ 
+-//go:build dragonfly || freebsd || linux || netbsd || openbsd
++//go:build dragonfly || freebsd || linux || netbsd || openbsd || qnx
+ 
+ package runtime
+ 
+--- a/src/runtime/stubs2.go
++++ b/src/runtime/stubs2.go
+@@ -2,7 +2,7 @@
+ // Use of this source code is governed by a BSD-style
+ // license that can be found in the LICENSE file.
+ 
+-//go:build !aix && !darwin && !js && !openbsd && !plan9 && !solaris && !wasip1 && !windows
++//go:build !aix && !darwin && !js && !openbsd && !plan9 && !solaris && !qnx && !wasip1 && !windows
+ 
+ package runtime
+ 
+--- a/src/runtime/stubs3.go
++++ b/src/runtime/stubs3.go
+@@ -2,7 +2,7 @@
+ // Use of this source code is governed by a BSD-style
+ // license that can be found in the LICENSE file.
+ 
+-//go:build !aix && !darwin && !freebsd && !openbsd && !plan9 && !solaris && !wasip1
++//go:build !aix && !darwin && !freebsd && !openbsd && !plan9 && !solaris && !qnx && !wasip1
+ 
+ package runtime
+ 
+--- a/src/runtime/timestub2.go
++++ b/src/runtime/timestub2.go
+@@ -2,7 +2,7 @@
+ // Use of this source code is governed by a BSD-style
+ // license that can be found in the LICENSE file.
+ 
+-//go:build !aix && !darwin && !freebsd && !openbsd && !solaris && !wasip1 && !windows && !(linux && amd64) && !plan9
++//go:build !aix && !darwin && !freebsd && !openbsd && !solaris && !qnx && !wasip1 && !windows && !(linux && amd64) && !plan9
+ 
+ package runtime
+ 
+--- a/src/runtime/tls_arm.s
++++ b/src/runtime/tls_arm.s
+@@ -23,6 +23,24 @@
+ #define TLSG_IS_VARIABLE
+ #endif
+ 
++// On QNX, ldqnx uses a proprietary TLS scheme and does not relocate ELF TLS
++// (R_ARM_TLS_TPOFF32), so tls_g is a plain variable holding a fixed offset.
++//
++// QNX 6.5 procnto never touches the CP15 thread-ID registers (TPIDRURO/URW):
++// it neither sets them nor saves/restores them on a context switch, so they
++// are per-CPU scratch shared by every process on that core. The kernel's real
++// per-thread pointer is cpupage->tls (kernel.S sets cpupageptr[RUNCPU]->tls on
++// every switch; libc's __tls() is exactly *(*_cpupage_ptr)). g lives in the
++// __reserved3 word of that struct _thread_local_storage (sys/storage.h), which
++// neither libc nor procnto use. Base = **_cpupage_ptr, tls_g = 56.
++#ifdef GOOS_qnx
++#define TLSG_IS_VARIABLE
++#define QNX_TLS_BASE(r) \
++	MOVW	runtime·qnx_cpupage_ptr(SB), r; \
++	MOVW	(r), r; \
++	MOVW	(r), r
++#endif
++
+ // save_g saves the g register into pthread-provided
+ // thread-local memory, so that we can call externally compiled
+ // ARM code that will overwrite those registers.
+@@ -35,7 +53,11 @@
+ 	// The replacement function saves LR in R11 over the call to read_tls_fallback.
+ 	// To make stack unwinding work, this function should NOT be marked as NOFRAME,
+ 	// as it may contain a call, which clobbers LR even just temporarily.
++#ifdef GOOS_qnx
++	QNX_TLS_BASE(R0) // **_cpupage_ptr = this thread's _thread_local_storage
++#else
+ 	MRC	15, 0, R0, C13, C0, 3 // fetch TLS base pointer
++#endif
+ 	BIC $3, R0 // Darwin/ARM might return unaligned pointer
+ 	MOVW	runtime·tls_g(SB), R11
+ 	ADD	R11, R0
+@@ -48,7 +70,11 @@
+ // ARM code that overwrote those registers.
+ TEXT runtime·load_g(SB),NOSPLIT,$0
+ 	// See save_g
++#ifdef GOOS_qnx
++	QNX_TLS_BASE(R0) // see save_g
++#else
+ 	MRC	15, 0, R0, C13, C0, 3 // fetch TLS base pointer
++#endif
+ 	BIC $3, R0 // Darwin/ARM might return unaligned pointer
+ 	MOVW	runtime·tls_g(SB), R11
+ 	ADD	R11, R0
+@@ -94,6 +120,11 @@
+ // Earlier androids are set up in gcc_android.c.
+ DATA runtime·tls_g+0(SB)/4, $8
+ #endif
++#ifdef GOOS_qnx
++// offsetof(struct _thread_local_storage, __reserved3): unused by libc/procnto.
++DATA runtime·tls_g+0(SB)/4, $56
++// runtime·qnx_cpupage_ptr (os_qnx.go) = &_cpupage_ptr, resolved by ldqnx.
++#endif
+ GLOBL runtime·tls_g+0(SB), NOPTR, $4
+ #else
+ GLOBL runtime·tls_g+0(SB), TLSBSS, $4
+--- a/src/syscall/forkpipe.go
++++ b/src/syscall/forkpipe.go
+@@ -2,7 +2,7 @@
+ // Use of this source code is governed by a BSD-style
+ // license that can be found in the LICENSE file.
+ 
+-//go:build aix || darwin
++//go:build aix || darwin || qnx
+ 
+ package syscall
+ 
+--- a/src/syscall/sockcmsg_unix_other.go
++++ b/src/syscall/sockcmsg_unix_other.go
+@@ -2,7 +2,7 @@
+ // Use of this source code is governed by a BSD-style
+ // license that can be found in the LICENSE file.
+ 
+-//go:build aix || darwin || freebsd || linux || netbsd || openbsd || solaris
++//go:build aix || darwin || freebsd || linux || netbsd || openbsd || solaris || qnx
+ 
+ package syscall
+ 
+--- a/src/net/cgo_unix_cgo_resn.go
++++ b/src/net/cgo_unix_cgo_resn.go
+@@ -17,7 +17,8 @@
+ #include <arpa/nameser.h>
+ #include <resolv.h>
+ 
+-#cgo !aix,!dragonfly,!freebsd LDFLAGS: -lresolv
++#cgo !aix,!dragonfly,!freebsd,!qnx LDFLAGS: -lresolv
++#cgo qnx LDFLAGS: -lsocket
+ */
+ import "C"
+
+--- a/src/os/user/cgo_lookup_unix.go
++++ b/src/os/user/cgo_lookup_unix.go
+@@ -194,7 +194,7 @@
+ // Because we can't use cgo in tests:
+ func structPasswdForNegativeTest() _C_struct_passwd {
+ 	sp := _C_struct_passwd{}
+-	*_C_pw_uidp(&sp) = 1<<32 - 2
+-	*_C_pw_gidp(&sp) = 1<<32 - 3
++	*_C_pw_uidp(&sp) = ^_C_uid_t(0) - 1
++	*_C_pw_gidp(&sp) = ^_C_gid_t(0) - 2
+ 	return sp
+ }
+ 
